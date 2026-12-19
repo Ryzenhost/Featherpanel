@@ -164,13 +164,17 @@ wait_healthy() {
 }
 
 show_panel_urls() {
-	local ip port
-	ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-	port="$(env_value FEATHERPANEL_PANEL_PORT)"
-	echo
-	ok "Panel đã chạy."
-	echo -e "  Truy cập: ${BOLD}http://${ip:-IP_SERVER}:${port}${NC}"
-	echo "  Hoặc qua Cloudflare Tunnel (mục 4) nếu đã gắn domain."
+    local ip port ts
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    port="$(env_value FEATHERPANEL_PANEL_PORT)"
+    ts="$(tailscale_ip)"
+    echo
+    ok "Panel đã chạy."
+    echo -e "  Truy cập LAN/IP: ${BOLD}http://${ip:-IP_SERVER}:${port}${NC}"
+    if [ -n "$ts" ]; then
+        echo -e "  Truy cập Tailscale: ${BOLD}http://${ts}:${port}${NC}"
+    fi
+    echo "  Hoặc qua Cloudflare Tunnel (mục 4) nếu đã gắn domain."
 }
 
 create_admin() {
@@ -284,66 +288,160 @@ update_panel() {
 	ok "Đã cập nhật panel."
 }
 
+# ---------- tailscale ----------
+tailscale_ip() {
+    command -v tailscale >/dev/null 2>&1 || return 1
+    tailscale ip -4 2>/dev/null | head -n1
+}
+
+install_tailscale() {
+    ensure_base || return 1
+    if ! command -v tailscale >/dev/null 2>&1; then
+        info "Cài Tailscale..."
+        curl -fsSL https://tailscale.com/install.sh | sh >/dev/null 2>&1 || {
+            err "Cài Tailscale thất bại."
+            return 1
+        }
+    fi
+    systemctl enable --now tailscaled >/dev/null 2>&1
+    if [ -z "$(tailscale_ip)" ]; then
+        info "Đăng nhập Tailscale: mở link hiện ra trên trình duyệt để xác thực máy này."
+        tailscale up || {
+            err "tailscale up thất bại."
+            return 1
+        }
+    fi
+    local ip
+    ip="$(tailscale_ip)"
+    if [ -z "$ip" ]; then
+        err "Chưa lấy được IPv4 Tailscale."
+        return 1
+    fi
+    ok "Tailscale IPv4 của máy này: $ip"
+    echo "  Dùng IP này cho: Panel URL của Wings, Public Hostname của Cloudflare Tunnel, hoặc mở panel: http://${ip}:$(env_value FEATHERPANEL_PANEL_PORT)"
+}
+
 # ---------- 3) wings ----------
 add_mythical_repo() {
-	local keyring=/etc/apt/keyrings/mythicalsystems.gpg
-	local list=/etc/apt/sources.list.d/mythicalsystems.list
-	if [ ! -s "$keyring" ]; then
-		install -d -m 0755 /etc/apt/keyrings
-		curl -fsSL https://apt.mythicalsystems.org/repository/keys/public.gpg |
-			gpg --batch --dearmor -o "$keyring" || {
-			err "Không tải được khóa APT MythicalSystems."
-			return 1
-		}
-		chmod 0644 "$keyring"
-	fi
-	echo "deb [arch=$(dpkg --print-architecture) signed-by=$keyring] https://apt.mythicalsystems.org/repository/MythicalSystems/ stable main" >"$list"
-	apt-get update -qq || {
-		err "apt update thất bại."
-		return 1
-	}
+    local keyring=/etc/apt/keyrings/mythicalsystems.gpg
+    local list=/etc/apt/sources.list.d/mythicalsystems.list
+    if [ ! -s "$keyring" ]; then
+        install -d -m 0755 /etc/apt/keyrings
+        curl -fsSL https://apt.mythicalsystems.org/repository/keys/public.gpg |
+            gpg --batch --dearmor -o "$keyring" || {
+            err "Không tải được khóa APT MythicalSystems."
+            return 1
+        }
+        chmod 0644 "$keyring"
+    fi
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=$keyring] https://apt.mythicalsystems.org/repository/MythicalSystems/ stable main" >"$list"
+    apt-get update -qq || {
+        err "apt update thất bại."
+        return 1
+    }
 }
 
 check_wings_port() {
-	if [ ! -f "$WINGS_CONFIG" ]; then
-		warn "Chưa thấy $WINGS_CONFIG (có thể wizard chưa hoàn tất)."
-		return 1
-	fi
-	local p
-	p="$(awk '/^api:/{a=1; next} a && /^[^ \t]/{a=0} a && /^[ \t]+port:/{print $2; exit}' "$WINGS_CONFIG")"
-	if [ "$p" = "$WINGS_API_PORT" ]; then
-		ok "Wings đang dùng cổng API $p."
-	else
-		warn "Cổng API Wings hiện là '${p:-không rõ}', cần là $WINGS_API_PORT."
-		warn "Sửa mục 'api: port:' trong $WINGS_CONFIG thành $WINGS_API_PORT rồi chạy: systemctl restart featherwings"
-	fi
+    if [ ! -f "$WINGS_CONFIG" ]; then
+        warn "Chưa thấy $WINGS_CONFIG (có thể cấu hình chưa hoàn tất)."
+        return 1
+    fi
+    local p
+    p="$(awk '/^api:/{a=1; next} a && /^[^ \t]/{a=0} a && /^[ \t]+port:/{print $2; exit}' "$WINGS_CONFIG")"
+    if [ "$p" = "$WINGS_API_PORT" ]; then
+        ok "Wings đang dùng cổng API $p."
+    else
+        warn "Cổng API Wings hiện là '${p:-không rõ}', cần là $WINGS_API_PORT."
+        warn "Sửa mục 'api: port:' trong $WINGS_CONFIG thành $WINGS_API_PORT rồi chạy: systemctl restart featherwings"
+    fi
 }
 
 install_wings() {
-	ensure_base || return 1
-	ensure_docker || return 1 # Wings chạy game server trong Docker
+    ensure_base || return 1
+    ensure_docker || return 1 # Wings chạy game server trong Docker
 
-	if command -v featherwings >/dev/null 2>&1; then
-		warn "FeatherWings đã được cài, bỏ qua bước cài đặt gói."
-	else
-		add_mythical_repo || return 1
-		apt-get install -y featherwings >/dev/null 2>&1 || {
-			err "Cài featherwings từ APT thất bại."
-			return 1
-		}
-		systemctl enable featherwings >/dev/null 2>&1
-		ok "Đã cài FeatherWings."
-	fi
+    if ! command -v featherwings >/dev/null 2>&1; then
+        add_mythical_repo || return 1
+        apt-get install -y featherwings >/dev/null 2>&1 || {
+            err "Cài featherwings từ APT thất bại."
+            return 1
+        }
+        ok "Đã cài FeatherWings."
+    else
+        warn "FeatherWings đã có sẵn, bỏ qua bước cài gói."
+    fi
+    systemctl enable featherwings >/dev/null 2>&1
 
-	local port url
-	port="$(env_value FEATHERPANEL_PANEL_PORT)"
-	url="http://127.0.0.1:${port:-$DEFAULT_PANEL_PORT}"
-	echo
-	info "Tiếp theo là wizard nối Wings với panel (panel: $url)."
-	warn "Khi tạo/chọn node, đặt cổng API (daemon) là ${WINGS_API_PORT}."
-	echo
-	featherwings configure --panel-url "$url"
-	check_wings_port
+    local port ts url choice token_id token_secret
+    port="$(env_value FEATHERPANEL_PANEL_PORT)"
+    port="${port:-$DEFAULT_PANEL_PORT}"
+    ts="$(tailscale_ip)"
+
+    echo
+    echo "Chọn Panel URL để Wings kết nối:"
+    echo "  1) http://127.0.0.1:${port}   (panel cùng máy)"
+    if [ -n "$ts" ]; then
+        echo "  2) http://${ts}:${port}   (Tailscale)"
+    else
+        echo "  2) Tailscale (chưa bật, chọn mục 6 trước nếu muốn dùng)"
+    fi
+    echo "  3) Nhập URL khác"
+    read -r -p "Chọn [1]: " choice
+    case "$choice" in
+    2)
+        if [ -n "$ts" ]; then
+            url="http://${ts}:${port}"
+        else
+            warn "Chưa có Tailscale, dùng localhost."
+            url="http://127.0.0.1:${port}"
+        fi
+        ;;
+    3)
+        read -r -p "Nhập Panel URL (vd https://panel.example.com): " url
+        ;;
+    *)
+        url="http://127.0.0.1:${port}"
+        ;;
+    esac
+    url="${url%/}"
+    if [ -z "$url" ]; then
+        err "Panel URL trống."
+        return 1
+    fi
+
+    echo
+    info "Trong panel: Admin → Nodes → tạo node, đặt cổng API là ${WINGS_API_PORT}, rồi copy Token ID và Token."
+    read -r -p "Token ID: " token_id
+    read -r -s -p "Token: " token_secret
+    echo
+    if [ -z "$token_id" ] || [ -z "$token_secret" ]; then
+        err "Thiếu Token ID hoặc Token."
+        return 1
+    fi
+
+    local help
+    help="$(featherwings configure --help 2>&1)"
+    if grep -q -- '--token-id' <<<"$help" && grep -qE -- '--token([ =,]|$)' <<<"$help"; then
+        info "Cấu hình Wings tự động..."
+        featherwings configure --panel-url "$url" --token-id "$token_id" --token "$token_secret" || {
+            err "featherwings configure thất bại. Xem lỗi phía trên."
+            return 1
+        }
+    else
+        warn "Bản featherwings này không có cờ --token-id/--token, chuyển sang wizard."
+        echo "  Panel URL: $url"
+        echo "  Token ID : $token_id"
+        echo "  Token    : $token_secret"
+        featherwings configure --panel-url "$url"
+    fi
+
+    systemctl restart featherwings >/dev/null 2>&1
+    check_wings_port
+    if systemctl is-active --quiet featherwings; then
+        ok "Wings đang chạy."
+    else
+        warn "Wings chưa chạy. Kiểm tra: journalctl -u featherwings -n 50"
+    fi
 }
 
 # ---------- 4) cloudflare tunnel ----------
@@ -369,49 +467,54 @@ extract_tunnel_token() {
 }
 
 setup_cloudflare_tunnel() {
-	ensure_base || return 1
-	if ! install_cloudflared; then
-		err "Không cài được cloudflared."
-		return 1
-	fi
+    ensure_base || return 1
+    if ! install_cloudflared; then
+        err "Không cài được cloudflared."
+        return 1
+    fi
 
-	echo
-	info "Trên Cloudflare Zero Trust: Networks → Tunnels → Create tunnel → chọn Debian → copy lệnh."
-	echo "Dán lệnh (hoặc chỉ token) rồi nhấn Enter:"
-	local input token
-	read -r input
-	token="$(extract_tunnel_token "$input")"
-	if [ "${#token}" -lt 20 ]; then
-		err "Token không hợp lệ."
-		return 1
-	fi
+    echo
+    info "Trên Cloudflare Zero Trust: Networks → Tunnels → Create tunnel → chọn Debian → copy lệnh."
+    echo "Dán lệnh (hoặc chỉ token) rồi nhấn Enter:"
+    local input token
+    read -r input
+    token="$(extract_tunnel_token "$input")"
+    if [ "${#token}" -lt 20 ]; then
+        err "Token không hợp lệ."
+        return 1
+    fi
 
-	if systemctl list-unit-files 2>/dev/null | grep -q '^cloudflared\.service'; then
-		warn "Đã có service cloudflared, sẽ thay bằng token mới."
-		systemctl stop cloudflared >/dev/null 2>&1
-		cloudflared service uninstall >/dev/null 2>&1
-	fi
+    if systemctl list-unit-files 2>/dev/null | grep -q '^cloudflared\.service'; then
+        warn "Đã có service cloudflared, sẽ thay bằng token mới."
+        systemctl stop cloudflared >/dev/null 2>&1
+        cloudflared service uninstall >/dev/null 2>&1
+    fi
 
-	if ! cloudflared service install "$token"; then
-		err "cloudflared service install thất bại."
-		return 1
-	fi
-	systemctl enable --now cloudflared >/dev/null 2>&1
+    if ! cloudflared service install "$token"; then
+        err "cloudflared service install thất bại."
+        return 1
+    fi
+    systemctl enable --now cloudflared >/dev/null 2>&1
 
-	if systemctl is-active --quiet cloudflared; then
-		ok "Cloudflare Tunnel đang chạy."
-	else
-		warn "Service cloudflared chưa chạy. Kiểm tra: systemctl status cloudflared"
-	fi
+    if systemctl is-active --quiet cloudflared; then
+        ok "Cloudflare Tunnel đang chạy."
+    else
+        warn "Service cloudflared chưa chạy. Kiểm tra: systemctl status cloudflared"
+    fi
 
-	local port
-	port="$(env_value FEATHERPANEL_PANEL_PORT)"
-	echo
-	echo "Bước cuối trên Cloudflare dashboard, mục Public Hostname của tunnel:"
-	echo -e "  Service: ${BOLD}HTTP${NC}    URL: ${BOLD}localhost:${port:-$DEFAULT_PANEL_PORT}${NC}"
-	if [ ! -f "$ENV_FILE" ]; then
-		warn "Panel chưa được cài (mục 1). Hãy cài panel trước để trang hoạt động."
-	fi
+    local port ts
+    port="$(env_value FEATHERPANEL_PANEL_PORT)"
+    port="${port:-$DEFAULT_PANEL_PORT}"
+    ts="$(tailscale_ip)"
+    echo
+    echo "Bước cuối trên Cloudflare dashboard, mục Public Hostname của tunnel:"
+    echo -e "  Service: ${BOLD}HTTP${NC}    URL: ${BOLD}localhost:${port}${NC}  (mặc định)"
+    if [ -n "$ts" ]; then
+        echo -e "  Hoặc dùng Tailscale:   URL: ${BOLD}${ts}:${port}${NC}"
+    fi
+    if [ ! -f "$ENV_FILE" ]; then
+        warn "Panel chưa được cài (mục 1). Hãy cài panel trước để trang hoạt động."
+    fi
 }
 
 # ---------- 5) gỡ panel ----------
@@ -438,50 +541,59 @@ uninstall_panel() {
 
 # ---------- menu ----------
 print_menu() {
-	echo -e "${BOLD}==========  FeatherPanel - Menu cài đặt  ==========${NC}"
-	if [ -f "$ENV_FILE" ]; then
-		echo -e "  Panel: ${GREEN}đã cài${NC} (cổng $(env_value FEATHERPANEL_PANEL_PORT))"
-	else
-		echo -e "  Panel: ${YELLOW}chưa cài${NC}"
-	fi
-	echo
-	echo "  1) Cài đặt Panel"
-	echo "  2) Cập nhật Panel"
-	echo "  3) Cài Wings cho node (cổng API ${WINGS_API_PORT})"
-	echo "  4) Cloudflare Tunnel (dán token, trỏ localhost:${DEFAULT_PANEL_PORT})"
-	echo "  5) Gỡ cài đặt Panel"
-	echo "  0) Thoát"
-	echo "=========================================================="
+    echo -e "${BOLD}==========  FeatherPanel - Menu cài đặt  ==========${NC}"
+    if [ -f "$ENV_FILE" ]; then
+        echo -e "  Panel: ${GREEN}đã cài${NC} (cổng $(env_value FEATHERPANEL_PANEL_PORT))"
+    else
+        echo -e "  Panel: ${YELLOW}chưa cài${NC}"
+    fi
+    local ts
+    ts="$(tailscale_ip)"
+    if [ -n "$ts" ]; then
+        echo -e "  Tailscale: ${GREEN}${ts}${NC}"
+    else
+        echo -e "  Tailscale: ${YELLOW}chưa bật${NC}"
+    fi
+    echo
+    echo "  1) Cài đặt Panel"
+    echo "  2) Cập nhật Panel"
+    echo "  3) Cài Wings cho node (nhập Panel URL + Token ID/Token, cài tự động)"
+    echo "  4) Cloudflare Tunnel (dán token, trỏ localhost hoặc IP Tailscale:${DEFAULT_PANEL_PORT})"
+    echo "  5) Gỡ cài đặt Panel"
+    echo "  6) Cài / bật Tailscale (lấy IPv4 Tailscale)"
+    echo "  0) Thoát"
+    echo "=========================================================="
 }
 
 main() {
-	require_root
-	require_tty
-	require_debian_like || exit 1
+    require_root
+    require_tty
+    require_debian_like || exit 1
 
-	while true; do
-		clear
-		print_menu
-		local choice
-		read -r -p "Chọn [0-5]: " choice
-		echo
-		case "$choice" in
-		1) install_panel ;;
-		2) update_panel ;;
-		3) install_wings ;;
-		4) setup_cloudflare_tunnel ;;
-		5) uninstall_panel ;;
-		0)
-			echo "Thoát."
-			exit 0
-			;;
-		*) warn "Lựa chọn không hợp lệ." ;;
-		esac
-		echo
-		read -r -p "Nhấn Enter để về menu..." _
-	done
+    while true; do
+        clear
+        print_menu
+        local choice
+        read -r -p "Chọn [0-6]: " choice
+        echo
+        case "$choice" in
+        1) install_panel ;;
+        2) update_panel ;;
+        3) install_wings ;;
+        4) setup_cloudflare_tunnel ;;
+        5) uninstall_panel ;;
+        6) install_tailscale ;;
+        0)
+            echo "Thoát."
+            exit 0
+            ;;
+        *) warn "Lựa chọn không hợp lệ." ;;
+        esac
+        echo
+        read -r -p "Nhấn Enter để về menu..." _
+    done
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-	main "$@"
+    main "$@"
 fi
