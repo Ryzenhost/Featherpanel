@@ -1,0 +1,685 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+'use client';
+
+import { activateOnKey } from '@/lib/a11y';
+import { BlockedState } from '@/components/featherui/BlockedState';
+import { PageLoading } from '@/components/featherui/PageLoading';
+import * as React from 'react';
+import { validateEggVariable } from '@/lib/eggVariableRules';
+import { EggVariableInput } from '@/components/server/EggVariableInput';
+import { useParams, useRouter, usePathname } from 'next/navigation';
+import axios, { AxiosError } from 'axios';
+import { useTranslation } from '@/contexts/TranslationContext';
+import { Boxes, AlertTriangle, Loader2, Zap, ChevronRight, Check } from 'lucide-react';
+import { ServerPageHeader } from '@/components/server/ServerPageHeader';
+import { Button } from '@/components/featherui/Button';
+import { Badge } from '@/components/ui/badge';
+import { toast } from 'sonner';
+import { useServerPermissions } from '@/hooks/useServerPermissions';
+import { useSettings } from '@/contexts/SettingsContext';
+import { usePluginWidgets } from '@/hooks/usePluginWidgets';
+import { WidgetRenderer } from '@/components/server/WidgetRenderer';
+import { cn, isEnabled } from '@/lib/utils';
+import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
+import type {
+    Variable,
+    ServerRealm,
+    ServerSpell,
+    RealmsResponse,
+    SpellsResponse,
+    SpellDetailsResponse,
+    Server,
+} from '@/types/server';
+
+interface ServerResponse {
+    success: boolean;
+    data: Server & {
+        variables: Variable[];
+        image?: string;
+    };
+}
+
+export default function ServerTransferSpellPage() {
+    const { uuidShort } = useParams() as { uuidShort: string };
+    const router = useRouter();
+    const pathname = usePathname();
+    const { t } = useTranslation();
+    const { settings, loading: settingsLoading } = useSettings();
+    const { loading: permissionsLoading } = useServerPermissions(uuidShort);
+    const { getWidgets } = usePluginWidgets('server-startup-transfer-spell');
+
+    const canChangeSpell = isEnabled(settings?.server_allow_egg_change);
+
+    const [server, setServer] = React.useState<(Server & { variables: Variable[] }) | null>(null);
+    const [loading, setLoading] = React.useState(true);
+    const [saving, setSaving] = React.useState(false);
+    const [variableValues, setVariableValues] = React.useState<Record<number, string>>({});
+    const [variableErrors, setVariableErrors] = React.useState<Record<number, string>>({});
+
+    const [currentStep, setCurrentStep] = React.useState<1 | 2 | 3>(1);
+
+    const [availableRealms, setAvailableRealms] = React.useState<ServerRealm[]>([]);
+    const [loadingRealms, setLoadingRealms] = React.useState(false);
+    const [selectedRealmId, setSelectedRealmId] = React.useState<string>('');
+
+    const [availableSpells, setAvailableSpells] = React.useState<ServerSpell[]>([]);
+    const [loadingSpells, setLoadingSpells] = React.useState(false);
+    const [selectedSpellId, setSelectedSpellId] = React.useState<string>('');
+
+    const [targetSpell, setTargetSpell] = React.useState<ServerSpell | null>(null);
+    const [targetVariables, setTargetVariables] = React.useState<Variable[]>([]);
+    const [wipeFiles, setWipeFiles] = React.useState(false);
+
+    const validateVariableAgainstRules = React.useCallback(
+        (value: string, rules: string): string => validateEggVariable(value, rules, t),
+        [t],
+    );
+
+    const validateOneVariable = React.useCallback(
+        (v: Variable, value: string) => {
+            const message = validateVariableAgainstRules(value, v.rules || '');
+            setVariableErrors((prev) => {
+                const next = { ...prev };
+                if (message) {
+                    next[v.variable_id] = message;
+                } else {
+                    delete next[v.variable_id];
+                }
+                return next;
+            });
+        },
+        [validateVariableAgainstRules],
+    );
+
+    const fetchAvailableSpells = React.useCallback(
+        async (realmId?: string) => {
+            if (!realmId) {
+                setAvailableSpells([]);
+                return;
+            }
+
+            setLoadingSpells(true);
+            try {
+                const { data } = await axios.get<SpellsResponse>('/api/user/spells', {
+                    params: { realm_id: realmId },
+                });
+                if (data.success) {
+                    setAvailableSpells(data.data.spells);
+                }
+            } catch (error) {
+                console.error('Failed to fetch spells:', error);
+                toast.error(getApiErrorMessage(error, t, 'serverStartup.failedToFetchSpells'));
+            } finally {
+                setLoadingSpells(false);
+            }
+        },
+        [t],
+    );
+
+    const fetchAvailableRealms = React.useCallback(
+        async (currentServer?: Server) => {
+            setLoadingRealms(true);
+            try {
+                const { data } = await axios.get<RealmsResponse>('/api/user/realms');
+                if (data.success) {
+                    let realms = data.data.realms;
+                    if (!isEnabled(settings?.server_allow_cross_realm_spell_change) && currentServer) {
+                        const currentRealmId = Number(currentServer.realm_id || currentServer.realm?.id || 0);
+                        if (currentRealmId > 0) {
+                            realms = realms.filter((r) => Number(r.id) === currentRealmId);
+                        }
+                    }
+                    setAvailableRealms(realms);
+                }
+            } catch (error) {
+                console.error('Failed to fetch realms:', error);
+                toast.error(getApiErrorMessage(error, t, 'serverStartup.failedToFetchRealms'));
+            } finally {
+                setLoadingRealms(false);
+            }
+        },
+        [settings?.server_allow_cross_realm_spell_change, t],
+    );
+
+    const fetchData = React.useCallback(async () => {
+        if (!uuidShort) return;
+        setLoading(true);
+        try {
+            const { data } = await axios.get<ServerResponse>(`/api/user/servers/${uuidShort}`);
+            if (data.success) {
+                const s = data.data;
+                setServer(s);
+
+                if (s.realm) {
+                    setSelectedRealmId(String(s.realm.id));
+                }
+
+                if (isEnabled(settings?.server_allow_egg_change)) {
+                    await fetchAvailableRealms(s);
+                    if (s.realm) {
+                        await fetchAvailableSpells(String(s.realm.id));
+
+                        if (!isEnabled(settings?.server_allow_cross_realm_spell_change)) {
+                            setCurrentStep(2);
+                        }
+                    }
+                }
+            }
+        } catch (error) {
+            console.error('Failed to fetch transfer data:', error);
+            toast.error(getApiErrorMessage(error, t, 'serverStartup.failedToFetchServer'));
+        } finally {
+            setLoading(false);
+        }
+    }, [
+        uuidShort,
+        t,
+        settings?.server_allow_egg_change,
+        settings?.server_allow_cross_realm_spell_change,
+        fetchAvailableRealms,
+        fetchAvailableSpells,
+    ]);
+
+    React.useEffect(() => {
+        if (!permissionsLoading && !settingsLoading) {
+            fetchData();
+        }
+    }, [permissionsLoading, settingsLoading, fetchData]);
+
+    const handleRealmSelect = (realmId: string) => {
+        if (!isEnabled(settings?.server_allow_cross_realm_spell_change) && server) {
+            const currentRealmId = Number(server.realm_id || server.realm?.id || 0);
+            if (realmId && currentRealmId > 0 && String(currentRealmId) !== String(realmId)) {
+                toast.warning(t('serverStartup.crossRealmRestricted'));
+                return;
+            }
+        }
+
+        setSelectedRealmId(realmId);
+        setSelectedSpellId('');
+        fetchAvailableSpells(realmId).then(() => {
+            setCurrentStep(2);
+        });
+    };
+
+    const handleSpellSelect = async (newSpellId: string) => {
+        if (!newSpellId) return;
+
+        setSelectedSpellId(newSpellId);
+
+        try {
+            setLoadingSpells(true);
+            const { data } = await axios.get<SpellDetailsResponse>(`/api/user/spells/${newSpellId}`);
+            if (data.success) {
+                const spell = data.data.spell;
+                const vars = data.data.variables || [];
+
+                setTargetSpell(spell);
+                setTargetVariables(
+                    vars.map((v) => {
+                        const vid = v.variable_id || v.id;
+                        return { ...v, variable_id: vid, id: vid };
+                    }),
+                );
+
+                const initialValues: Record<number, string> = {};
+                vars.forEach((v) => {
+                    const vid = v.variable_id || v.id;
+                    initialValues[vid] = v.default_value || '';
+                });
+                setVariableValues(initialValues);
+                setVariableErrors({});
+                setCurrentStep(3);
+            }
+        } catch (error) {
+            console.error('Failed to fetch spell details:', error);
+            toast.error(getApiErrorMessage(error, t, 'serverStartup.failedToFetchSpell'));
+        } finally {
+            setLoadingSpells(false);
+        }
+    };
+
+    const handleBackToStep = (step: 1 | 2 | 3) => {
+        if (step === 1 && !isEnabled(settings?.server_allow_cross_realm_spell_change)) {
+            return;
+        }
+
+        if (step === 1) {
+            setSelectedSpellId('');
+            setTargetSpell(null);
+            setTargetVariables([]);
+        } else if (step === 2) {
+            setTargetSpell(null);
+            setTargetVariables([]);
+        }
+        setCurrentStep(step);
+    };
+
+    const handleSave = async () => {
+        if (!targetSpell) return;
+
+        setSaving(true);
+
+        let hasErrors = false;
+        const errors: Record<number, string> = {};
+        targetVariables.forEach((v) => {
+            const val = variableValues[v.variable_id] || '';
+            const err = validateVariableAgainstRules(val, v.rules || '');
+            if (err) {
+                errors[v.variable_id] = err;
+                hasErrors = true;
+            }
+        });
+        setVariableErrors(errors);
+
+        if (hasErrors) {
+            setSaving(false);
+            toast.error(t('serverStartup.pleaseFixErrors'));
+            return;
+        }
+
+        try {
+            const payload = {
+                spell_id: targetSpell.id,
+                wipe_files: wipeFiles,
+                // Only user-editable variables may be written; non-editable use spell defaults server-side
+                variables: targetVariables
+                    .filter((v) => isEnabled(v.user_editable))
+                    .map((v) => ({
+                        variable_id: v.variable_id,
+                        variable_value: variableValues[v.variable_id] || '',
+                    })),
+            };
+
+            const { data } = await axios.put<{ success: boolean; message?: string }>(
+                `/api/user/servers/${uuidShort}`,
+                payload,
+            );
+            if (data.success) {
+                toast.success(t('serverStartup.spellChanged'));
+                router.push(`/server/${uuidShort}/startup`);
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'serverStartup.saveError'));
+            }
+        } catch (error) {
+            const axiosError = error as AxiosError<{ message?: string }>;
+            const msg = getApiErrorMessage(axiosError, t, 'serverStartup.saveError');
+            toast.error(msg);
+            console.error('Transfer failed:', error);
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    if (permissionsLoading || settingsLoading || loading) {
+        return <PageLoading />;
+    }
+
+    if (!canChangeSpell) {
+        return (
+            <BlockedState
+                title={t('serverStartup.spellChangeDisabled')}
+                description={t('serverStartup.spellChangeDisabledDescription')}
+                actionLabel={t('common.goBack')}
+                onAction={() => router.push(`/server/${uuidShort}`)}
+            />
+        );
+    }
+
+    return (
+        <div key={pathname} className='space-y-6 pb-12 font-sans'>
+            <WidgetRenderer widgets={getWidgets('server-startup-transfer-spell', 'top-of-page')} />
+
+            <ServerPageHeader
+                title={t('navigation.items.transferSpell')}
+                description={t('serverStartup.spellSelectionHelp')}
+                actions={
+                    <div className='flex w-full flex-wrap gap-2 sm:w-auto sm:flex-nowrap sm:items-center sm:gap-3'>
+                        <Button
+                            variant='plain'
+                            size='default'
+                            onClick={() => handleBackToStep(1)}
+                            disabled={currentStep === 1 || saving}
+                            className='hover:border-border hover:bg-muted/60 order-2 border border-transparent bg-transparent text-xs sm:order-1'
+                        >
+                            {t('common.cancel')}
+                        </Button>
+                        <Button
+                            size='default'
+                            variant='default'
+                            onClick={handleSave}
+                            disabled={currentStep !== 3 || saving || Object.keys(variableErrors).length > 0}
+                            data-fp-save-shortcut
+                            loading={saving}
+                            className='order-1 min-w-0 flex-1 sm:order-2 sm:flex-none'
+                        >
+                            {saving ? (
+                                t('common.saving')
+                            ) : (
+                                <>
+                                    <Zap className='mr-3 h-5 w-5' />
+                                    {t('serverStartup.applySpellChange')}
+                                </>
+                            )}
+                        </Button>
+                    </div>
+                }
+            />
+            <WidgetRenderer widgets={getWidgets('server-startup-transfer-spell', 'after-header')} />
+
+            <div className='grid grid-cols-3 gap-4'>
+                {[
+                    {
+                        step: 1,
+                        label: t('serverStartup.selectRealm'),
+                        disabled: !isEnabled(settings?.server_allow_cross_realm_spell_change),
+                    },
+                    { step: 2, label: t('serverStartup.selectSpell'), disabled: false },
+                    { step: 3, label: t('serverStartup.configureVariables'), disabled: false },
+                ].map((s) => (
+                    <div
+                        role='button'
+                        tabIndex={0}
+                        onKeyDown={activateOnKey}
+                        key={s.step}
+                        onClick={() => !s.disabled && currentStep > s.step && handleBackToStep(s.step as 1 | 2 | 3)}
+                        className={cn(
+                            'relative overflow-hidden rounded-lg border p-4 transition-all duration-300',
+                            currentStep === s.step
+                                ? 'bg-primary/10 border-primary/30'
+                                : currentStep > s.step && !s.disabled
+                                  ? 'cursor-pointer border-emerald-500/20 bg-emerald-500/5 hover:bg-emerald-500/10'
+                                  : 'border-border/50 bg-muted/40 opacity-40',
+                            s.disabled && currentStep !== s.step && 'cursor-not-allowed',
+                        )}
+                    >
+                        <div className='flex items-center justify-between'>
+                            <span
+                                className={cn(
+                                    'text-xs font-semibold',
+                                    currentStep === s.step
+                                        ? 'text-primary'
+                                        : currentStep > s.step
+                                          ? 'text-emerald-500'
+                                          : 'text-muted-foreground',
+                                )}
+                            >
+                                {t('serverStartup.stepLabel', { step: String(s.step) })}
+                            </span>
+                            {currentStep > s.step && (
+                                <Check className='animate-in zoom-in-0 h-4 w-4 text-emerald-500 duration-500' />
+                            )}
+                        </div>
+                        <h3
+                            className={cn(
+                                'mt-1 text-sm font-semibold tracking-tight uppercase',
+                                currentStep === s.step
+                                    ? 'text-foreground'
+                                    : currentStep > s.step
+                                      ? 'text-emerald-500/80'
+                                      : 'text-muted-foreground/60',
+                            )}
+                        >
+                            {s.label}
+                        </h3>
+                    </div>
+                ))}
+            </div>
+
+            <div className='relative min-h-100'>
+                {currentStep === 1 && (
+                    <div className='grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3'>
+                        {loadingRealms ? (
+                            <div className='col-span-full flex items-center justify-center py-12'>
+                                <Loader2 className='text-muted-foreground h-5 w-5 animate-spin' aria-hidden />
+                            </div>
+                        ) : (
+                            availableRealms.map((realm) => (
+                                <button
+                                    type='button'
+                                    key={realm.id}
+                                    onClick={() => handleRealmSelect(String(realm.id))}
+                                    className={cn(
+                                        'group fp-surface fp-surface-interactive relative w-full rounded-lg border p-5 text-left transition-colors',
+                                        selectedRealmId === String(realm.id) && 'ring-primary/60 ring-2',
+                                    )}
+                                >
+                                    <div className='relative z-10 space-y-4'>
+                                        <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                                            <Boxes className='h-4 w-4' />
+                                        </div>
+                                        <div>
+                                            <h3 className='text-sm font-semibold'>{realm.name}</h3>
+                                            <p className='text-muted-foreground mt-1 line-clamp-2 text-sm'>
+                                                {realm.description || t('serverStartup.discoverRealmsHelp')}
+                                            </p>
+                                        </div>
+                                        <div className='text-muted-foreground group-hover:text-foreground flex items-center text-sm font-medium transition-colors'>
+                                            {t('serverStartup.viewSpells')} <ChevronRight className='ml-1 h-4 w-4' />
+                                        </div>
+                                    </div>
+                                </button>
+                            ))
+                        )}
+                    </div>
+                )}
+
+                {currentStep === 2 && (
+                    <div className='space-y-8'>
+                        <div className='grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3'>
+                            {loadingSpells ? (
+                                <div className='col-span-full flex items-center justify-center py-12'>
+                                    <Loader2 className='text-muted-foreground h-5 w-5 animate-spin' aria-hidden />
+                                </div>
+                            ) : (
+                                availableSpells.map((spell) => (
+                                    <button
+                                        type='button'
+                                        key={spell.id}
+                                        onClick={() => handleSpellSelect(String(spell.id))}
+                                        className={cn(
+                                            'group fp-surface fp-surface-interactive flex w-full items-center gap-4 rounded-lg border p-4 text-left transition-colors',
+                                            selectedSpellId === String(spell.id) && 'ring-primary/60 ring-2',
+                                        )}
+                                    >
+                                        <div className='fp-icon-tile flex h-9 w-9 shrink-0 items-center justify-center rounded-md'>
+                                            <Zap
+                                                className={cn(
+                                                    'h-4 w-4 transition-colors',
+                                                    selectedSpellId === String(spell.id)
+                                                        ? 'text-primary'
+                                                        : 'text-muted-foreground group-hover:text-primary/70',
+                                                )}
+                                            />
+                                        </div>
+                                        <div className='min-w-0 flex-1'>
+                                            <h3 className='truncate text-sm font-semibold'>{spell.name}</h3>
+                                            <div className='mt-0.5 flex items-center gap-2'>
+                                                <span className='text-muted-foreground text-xs font-medium'>
+                                                    {t('serverStartup.apiId', { id: String(spell.id) })}
+                                                </span>
+                                                <span
+                                                    className='bg-muted-foreground/40 h-1 w-1 rounded-full'
+                                                    aria-hidden
+                                                />
+                                                <span className='text-xs font-medium text-emerald-700 dark:text-emerald-400'>
+                                                    {t('serverStartup.compatible')}
+                                                </span>
+                                            </div>
+                                        </div>
+                                        <ChevronRight className='text-muted-foreground group-hover:text-foreground h-4 w-4 shrink-0 transition-colors' />
+                                    </button>
+                                ))
+                            )}
+                        </div>
+                    </div>
+                )}
+
+                {currentStep === 3 && targetSpell && (
+                    <div className='space-y-8'>
+                        <div className='rounded-lg border border-amber-500/30 p-5'>
+                            <div className='flex items-start gap-3'>
+                                <div className='mt-1 shrink-0'>
+                                    <AlertTriangle className='h-4 w-4 text-amber-500' />
+                                </div>
+                                <div className='space-y-4'>
+                                    <div className='space-y-1'>
+                                        <h3 className='text-foreground text-base font-semibold'>
+                                            {t('serverStartup.configureNewVariables')}
+                                        </h3>
+                                        <p className='text-muted-foreground text-sm'>
+                                            {t('serverStartup.transitionTo')}{' '}
+                                            <span className='text-foreground font-medium'>{targetSpell.name}</span>{' '}
+                                            {t('serverStartup.requiresSettings')}
+                                        </p>
+                                    </div>
+
+                                    <div className='border-border/60 bg-muted/60 flex items-center gap-4 rounded-lg border p-4 dark:border-white/5 dark:bg-black/20'>
+                                        <div
+                                            role='button'
+                                            tabIndex={0}
+                                            onKeyDown={activateOnKey}
+                                            className='group/wipe relative flex cursor-pointer items-center select-none'
+                                            onClick={() => setWipeFiles(!wipeFiles)}
+                                        >
+                                            <div
+                                                className={cn(
+                                                    'h-6 w-11 rounded-full border-2 transition-all duration-300',
+                                                    wipeFiles
+                                                        ? 'border-amber-500 bg-amber-500'
+                                                        : 'border-border/60 bg-muted/40',
+                                                )}
+                                            >
+                                                <div
+                                                    className={cn(
+                                                        'absolute top-1 left-1 h-4 w-4 rounded-full bg-white transition-all duration-300',
+                                                        wipeFiles ? 'translate-x-5' : 'translate-x-0',
+                                                    )}
+                                                />
+                                            </div>
+                                            <div className='ml-3'>
+                                                <h4 className='text-xs font-medium text-amber-500'>
+                                                    {t('serverStartup.wipeFilesOnSpellChange')}
+                                                </h4>
+                                                <p className='text-xs font-medium text-amber-500/50'>
+                                                    {t('serverStartup.wipeFilesRecommendation')}
+                                                </p>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        {targetVariables.length === 0 ? (
+                            <div className='fp-surface text-muted-foreground flex flex-col items-center justify-center space-y-4 rounded-lg border border-dashed py-16 text-center'>
+                                <Zap className='text-muted-foreground/70 h-6 w-6' strokeWidth={1.5} aria-hidden />
+                                <p className='text-muted-foreground text-sm'>
+                                    {t('serverStartup.unconfiguredVariables')}
+                                </p>
+                            </div>
+                        ) : (
+                            <div className='grid grid-cols-1 gap-8 md:grid-cols-2 xl:grid-cols-3'>
+                                {targetVariables.map((v) => (
+                                    <div key={v.variable_id} className='group/var space-y-4'>
+                                        <div className='ml-1 flex items-center justify-between'>
+                                            <div className='flex items-center gap-3'>
+                                                <div
+                                                    className={cn(
+                                                        'h-2 w-2 rounded-full transition-all duration-300',
+                                                        variableErrors[v.variable_id]
+                                                            ? 'bg-red-500'
+                                                            : 'bg-primary/40 group-hover/var:bg-primary',
+                                                    )}
+                                                />
+                                                <label className='text-muted-foreground group-hover/var:text-foreground text-xs font-medium tracking-[0.15em] transition-all'>
+                                                    {v.name}{' '}
+                                                    {v.rules && v.rules.includes('required') && (
+                                                        <span className='font-semibold text-red-500'>*</span>
+                                                    )}
+                                                </label>
+                                            </div>
+                                            {v.rules && v.rules.includes('required') && (
+                                                <Badge
+                                                    variant='outline'
+                                                    className='border-primary/20 bg-primary/5 text-primary text-xs font-semibold'
+                                                >
+                                                    {t('serverStartup.required')}
+                                                </Badge>
+                                            )}
+                                        </div>
+
+                                        <div className='relative'>
+                                            <EggVariableInput
+                                                fieldType={v.field_type}
+                                                value={variableValues[v.variable_id] ?? ''}
+                                                onChange={(e) => {
+                                                    const val = e.target.value;
+                                                    setVariableValues((prev) => ({ ...prev, [v.variable_id]: val }));
+                                                    validateOneVariable(v, val);
+                                                }}
+                                                disabled={saving || !isEnabled(v.user_editable)}
+                                                error={!!variableErrors[v.variable_id]}
+                                                placeholder={v.default_value || t('serverStartup.enterValue')}
+                                            />
+                                        </div>
+
+                                        {variableErrors[v.variable_id] ? (
+                                            <p className='animate-in slide-in-from-left-2 ml-2 text-xs font-semibold text-red-500'>
+                                                {variableErrors[v.variable_id]}
+                                            </p>
+                                        ) : (
+                                            v.description && (
+                                                <p className='text-muted-foreground ml-2 line-clamp-1 text-xs font-semibold transition-all group-hover/var:line-clamp-none'>
+                                                    {v.description}
+                                                </p>
+                                            )
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+
+                        <div className='border-border/50 flex flex-col items-center border-t pt-8'>
+                            <p className='text-muted-foreground mb-6 text-xs font-semibold'>
+                                {t('serverStartup.doubleCheckConfiguration')}
+                            </p>
+                            <Button
+                                size='default'
+                                variant='default'
+                                onClick={handleSave}
+                                disabled={saving}
+                                loading={saving}
+                                data-fp-save-shortcut
+                            >
+                                {saving ? (
+                                    t('common.processing')
+                                ) : (
+                                    <>
+                                        <Zap className='fill-primary-foreground mr-3 h-6 w-6' />
+                                        {t('serverStartup.applyNewSoftware')}
+                                    </>
+                                )}
+                            </Button>
+                        </div>
+                    </div>
+                )}
+            </div>
+            <WidgetRenderer widgets={getWidgets('server-startup-transfer-spell', 'bottom-of-page')} />
+        </div>
+    );
+}

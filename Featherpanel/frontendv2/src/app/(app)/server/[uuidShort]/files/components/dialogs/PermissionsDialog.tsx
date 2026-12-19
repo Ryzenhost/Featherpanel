@@ -1,0 +1,126 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+'use client';
+
+import { getApiErrorMessage } from '@/lib/api-errors';
+import { useState, useEffect } from 'react';
+import {
+    Dialog,
+    DialogContent,
+    DialogHeader,
+    DialogTitle,
+    DialogFooter,
+    DialogDescription,
+} from '@/components/ui/dialog';
+import { Button } from '@/components/featherui/Button';
+import { Input } from '@/components/featherui/Input';
+import { toast } from 'sonner';
+import { useFileManagerApi } from '@/contexts/FileManagerApiContext';
+import { ShieldCheck, Info } from 'lucide-react';
+import { useTranslation } from '@/contexts/TranslationContext';
+
+interface PermissionsDialogProps {
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+    uuid: string;
+    root: string;
+    files: string[];
+    onSuccess: () => void;
+}
+
+export function PermissionsDialog({ open, onOpenChange, uuid, root, files, onSuccess }: PermissionsDialogProps) {
+    const filesApi = useFileManagerApi();
+    const { t } = useTranslation();
+    const [mode, setMode] = useState('644');
+    const [loading, setLoading] = useState(false);
+
+    useEffect(() => {
+        if (open) {
+            setMode('644');
+        }
+    }, [open]);
+
+    const handleUpdate = async () => {
+        setLoading(true);
+        const toastId = toast.loading(t('files.dialogs.permissions.updating'));
+        try {
+            const updates = files.map((f) => ({ file: f, mode }));
+            await filesApi.changePermissions(uuid, root, updates);
+            toast.success(t('files.dialogs.permissions.success'), { id: toastId });
+            onSuccess();
+            onOpenChange(false);
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'files.dialogs.permissions.error'), { id: toastId });
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    return (
+        <Dialog open={open} onOpenChange={onOpenChange}>
+            <DialogContent className='sm:max-w-md'>
+                <DialogHeader>
+                    <div className='flex items-center gap-3'>
+                        <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg border'>
+                            <ShieldCheck className='h-4 w-4' />
+                        </div>
+                        <div>
+                            <DialogTitle>{t('files.dialogs.permissions.title')}</DialogTitle>
+                            <DialogDescription>
+                                {t('files.dialogs.permissions.description', { count: String(files.length) })}
+                            </DialogDescription>
+                        </div>
+                    </div>
+                </DialogHeader>
+
+                <div className='flex flex-col gap-4 py-4'>
+                    <div className='fp-surface-inset flex items-start gap-3 rounded-lg border p-4'>
+                        <Info className='mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400' />
+                        <p className='text-muted-foreground text-xs leading-relaxed'>
+                            {t('files.dialogs.permissions.info')}
+                        </p>
+                    </div>
+
+                    <div className='space-y-2'>
+                        <label className='text-sm font-medium'>{t('files.dialogs.permissions.mode_label')}</label>
+                        <Input
+                            placeholder={t('files.dialogs.permissions.mode_placeholder')}
+                            value={mode}
+                            onChange={(e) => setMode(e.target.value)}
+                            className='text-center font-mono text-lg tracking-wide'
+                            maxLength={4}
+                        />
+                    </div>
+                </div>
+
+                <DialogFooter>
+                    <Button variant='ghost' onClick={() => onOpenChange(false)}>
+                        {t('files.dialogs.permissions.cancel')}
+                    </Button>
+                    <Button
+                        variant='default'
+                        onClick={handleUpdate}
+                        disabled={loading || !mode}
+                        className='px-6'
+                        data-fp-save-shortcut
+                    >
+                        {t('files.dialogs.permissions.update')}
+                    </Button>
+                </DialogFooter>
+            </DialogContent>
+        </Dialog>
+    );
+}

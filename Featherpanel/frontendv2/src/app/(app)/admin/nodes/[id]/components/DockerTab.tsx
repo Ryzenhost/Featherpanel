@@ -1,0 +1,143 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+import React, { useState } from 'react';
+import { useTranslation } from '@/contexts/TranslationContext';
+import { getApiErrorMessage } from '@/lib/api-errors';
+import { PageCard } from '@/components/featherui/PageCard';
+import { Button } from '@/components/featherui/Button';
+import { LayoutGrid, Trash2, RefreshCw, AlertTriangle, Info } from 'lucide-react';
+import { formatBytes } from '@/lib/format';
+import axios from 'axios';
+import { DockerResponse } from '../types';
+import { toast } from 'sonner';
+
+interface DockerTabProps {
+    nodeId: number;
+    loading: boolean;
+    data: DockerResponse | null;
+    error: string | null;
+    onRefresh: () => void;
+}
+
+export function DockerTab({ nodeId, loading, data, error, onRefresh }: DockerTabProps) {
+    const { t } = useTranslation();
+    const [cleaning, setCleaning] = useState(false);
+
+    const handlePrune = async () => {
+        if (!confirm(t('admin.node.view.docker.prune_confirm'))) return;
+
+        setCleaning(true);
+        try {
+            await axios.delete(`/api/wings/admin/node/${nodeId}/docker/prune`);
+            toast.success(t('admin.node.view.docker.prune_success'));
+            onRefresh();
+        } catch (e: unknown) {
+            toast.error(getApiErrorMessage(e, t, 'admin.node.view.docker.prune_failed'));
+        } finally {
+            setCleaning(false);
+        }
+    };
+
+    if (loading) {
+        return (
+            <div className='flex items-center justify-center py-12'>
+                <RefreshCw className='text-primary h-8 w-8 animate-spin' />
+            </div>
+        );
+    }
+
+    if (error) {
+        return (
+            <PageCard title={t('admin.node.view.docker.error_title')} icon={AlertTriangle}>
+                <div className='bg-destructive/10 border-destructive/20 space-y-4 rounded-lg border p-6 text-center'>
+                    <p className='text-destructive'>{error}</p>
+                    <Button variant='outline' onClick={onRefresh}>
+                        {t('common.retry')}
+                    </Button>
+                </div>
+            </PageCard>
+        );
+    }
+
+    if (!data) return null;
+
+    const { dockerDiskUsage } = data;
+
+    const stats = [
+        {
+            label: t('admin.node.view.docker.containers_size'),
+            value: formatBytes(dockerDiskUsage.containers_size),
+            description: t('admin.node.view.docker.containers_size_help'),
+        },
+        {
+            label: t('admin.node.view.docker.images_total'),
+            value: dockerDiskUsage.images_total,
+            description: t('admin.node.view.docker.images_total_help'),
+        },
+        {
+            label: t('admin.node.view.docker.images_active'),
+            value: dockerDiskUsage.images_active,
+            description: t('admin.node.view.docker.images_active_help'),
+        },
+        {
+            label: t('admin.node.view.docker.images_size'),
+            value: formatBytes(dockerDiskUsage.images_size),
+            description: t('admin.node.view.docker.images_size_help'),
+        },
+        {
+            label: t('admin.node.view.docker.cache_size'),
+            value: formatBytes(dockerDiskUsage.build_cache_size),
+            description: t('admin.node.view.docker.cache_size_help'),
+        },
+    ];
+
+    return (
+        <div className='space-y-6'>
+            <PageCard
+                title={t('admin.node.view.docker.title')}
+                icon={LayoutGrid}
+                action={
+                    <Button
+                        variant='destructive'
+                        size='sm'
+                        onClick={handlePrune}
+                        loading={cleaning}
+                        title={t('admin.node.view.docker.prune')}
+                    >
+                        <Trash2 className='mr-2 h-4 w-4' />
+                        {t('admin.node.view.docker.prune')}
+                    </Button>
+                }
+            >
+                <div className='grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3'>
+                    {stats.map((stat, index) => (
+                        <div key={index} className='fp-surface-inset rounded-lg border p-6'>
+                            <p className='text-muted-foreground mb-2 text-xs font-medium'>{stat.label}</p>
+                            <h3 className='mb-1 text-base font-semibold'>{stat.value}</h3>
+                            <p className='text-muted-foreground text-xs leading-relaxed'>{stat.description}</p>
+                        </div>
+                    ))}
+                </div>
+            </PageCard>
+
+            <PageCard title={t('admin.node.view.docker.info_title')} icon={Info}>
+                <p className='text-muted-foreground text-sm leading-relaxed'>
+                    {t('admin.node.view.docker.info_description')}
+                </p>
+            </PageCard>
+        </div>
+    );
+}

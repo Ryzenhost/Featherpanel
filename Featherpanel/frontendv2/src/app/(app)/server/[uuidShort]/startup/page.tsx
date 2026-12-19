@@ -1,0 +1,810 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+'use client';
+
+import { activateOnKey } from '@/lib/a11y';
+import { BlockedState } from '@/components/featherui/BlockedState';
+import * as React from 'react';
+import { validateEggVariable } from '@/lib/eggVariableRules';
+import { EggVariableInput } from '@/components/server/EggVariableInput';
+import { useParams, useRouter, usePathname } from 'next/navigation';
+import axios, { AxiosError } from 'axios';
+import { useTranslation } from '@/contexts/TranslationContext';
+import { ServerPageHeader } from '@/components/server/ServerPageHeader';
+import { PageCard } from '@/components/featherui/PageCard';
+import { Zap, ChevronRight, RefreshCw, Save, Terminal, Container, Settings, Lock, Plus, Trash2 } from 'lucide-react';
+import { Button } from '@/components/featherui/Button';
+import { Input } from '@/components/featherui/Input';
+import { Textarea } from '@/components/featherui/Textarea';
+import { FormSection } from '@/components/featherui/FormSection';
+import { toast } from 'sonner';
+import { useServerPermissions } from '@/hooks/useServerPermissions';
+import { useSettings } from '@/contexts/SettingsContext';
+import { usePluginWidgets } from '@/hooks/usePluginWidgets';
+import { WidgetRenderer } from '@/components/server/WidgetRenderer';
+import { ServerSpellNoticeBanner } from '@/components/server/ServerSpellNoticeBanner';
+import { cn, isEnabled } from '@/lib/utils';
+import { buildSpellDockerImageOptions, resolveSpellDefaultDockerImage } from '@/lib/spellDockerImages';
+import type { Variable, Server, CustomVariable } from '@/types/server';
+import { PageLoading } from '@/components/featherui/PageLoading';
+import { ErrorState } from '@/components/featherui/ErrorState';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
+
+interface ServerResponse {
+    success: boolean;
+    data: Server & {
+        variables: Variable[];
+        custom_variables?: CustomVariable[];
+        image?: string;
+    };
+}
+
+export default function ServerStartupPage() {
+    const { uuidShort } = useParams() as { uuidShort: string };
+    const router = useRouter();
+    const pathname = usePathname();
+    const { t } = useTranslation();
+    const { settings, loading: settingsLoading } = useSettings();
+    const { hasPermission, loading: permissionsLoading } = useServerPermissions(uuidShort);
+    const { getWidgets } = usePluginWidgets('server-startup');
+
+    const canRead = hasPermission('startup.read');
+    const canUpdateStartup = hasPermission('startup.update') && isEnabled(settings?.server_allow_startup_change);
+    // With custom startup commands off, users can still go back to the spell's startup command.
+    const canRestoreStartup = hasPermission('startup.update');
+    const canUpdateDockerImage = hasPermission('startup.docker-image');
+    const allowCustomDockerImage = isEnabled(settings?.server_allow_custom_docker_image);
+    const canManageCustomVariables = hasPermission('startup.update');
+    const canChangeSpell = isEnabled(settings?.server_allow_egg_change);
+
+    const [server, setServer] = React.useState<(Server & { variables: Variable[] }) | null>(null);
+    const [loading, setLoading] = React.useState(true);
+    const [loadError, setLoadError] = React.useState<string | null>(null);
+    const [saving, setSaving] = React.useState(false);
+    const [variables, setVariables] = React.useState<Variable[]>([]);
+    const [customVariables, setCustomVariables] = React.useState<CustomVariable[]>([]);
+    const [customVariableSaving, setCustomVariableSaving] = React.useState(false);
+    const [availableDockerImages, setAvailableDockerImages] = React.useState<{ name: string; value: string }[]>([]);
+    const [spellDefaultDockerImage, setSpellDefaultDockerImage] = React.useState('');
+    const [defaultStartupCommand, setDefaultStartupCommand] = React.useState('');
+    // Image the form starts from after normalising to an allowed option, so loading alone never
+    // counts as an unsaved change.
+    const [imageBaseline, setImageBaseline] = React.useState('');
+
+    const [form, setForm] = React.useState({
+        startup: '',
+        image: '',
+    });
+
+    const [variableValues, setVariableValues] = React.useState<Record<number, string>>({});
+    const [variableErrors, setVariableErrors] = React.useState<Record<number, string>>({});
+    const [customVariableForm, setCustomVariableForm] = React.useState({
+        name: '',
+        env_variable: '',
+        variable_value: '',
+        is_encrypted: false,
+    });
+
+    const validateVariableAgainstRules = React.useCallback(
+        (value: string, rules: string): string => validateEggVariable(value, rules, t),
+        [t],
+    );
+
+    const validateOneVariable = React.useCallback(
+        (v: Variable, value: string) => {
+            const message = validateVariableAgainstRules(value, v.rules || '');
+            setVariableErrors((prev) => {
+                const next = { ...prev };
+                if (message) {
+                    next[v.variable_id] = message;
+                } else {
+                    delete next[v.variable_id];
+                }
+                return next;
+            });
+        },
+        [validateVariableAgainstRules],
+    );
+
+    const fetchData = React.useCallback(async () => {
+        if (!uuidShort || !canRead) return;
+        setLoading(true);
+        try {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+            const { data } = await Promise.race([
+                axios.get<ServerResponse>(`/api/user/servers/${uuidShort}`, {
+                    signal: controller.signal,
+                }),
+                new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Request timeout')), 15000)),
+            ]);
+
+            clearTimeout(timeoutId);
+
+            if (data.success) {
+                const s = data.data;
+                setServer(s);
+                setLoadError(null);
+                setForm({
+                    startup: s.startup || '',
+                    image: s.image || s.docker_image || '',
+                });
+                setDefaultStartupCommand(s.spell?.startup || '');
+                const vars = s.variables || [];
+                setVariables(vars);
+                setCustomVariables(s.custom_variables || []);
+                const values: Record<number, string> = {};
+                vars.forEach((v) => {
+                    values[v.variable_id] = v.variable_value ?? '';
+                });
+                setVariableValues(values);
+
+                try {
+                    const currentImage = (s.image || s.docker_image || '').trim();
+                    const imageOptions = s.spell
+                        ? buildSpellDockerImageOptions(s.spell, currentImage)
+                        : currentImage
+                          ? [{ name: currentImage, value: currentImage }]
+                          : [];
+                    setAvailableDockerImages(imageOptions);
+
+                    const defaultImage = s.spell ? resolveSpellDefaultDockerImage(s.spell) : '';
+                    setSpellDefaultDockerImage(defaultImage);
+
+                    const allowedValues = imageOptions.map((img) => img.value);
+
+                    let initialImage = currentImage;
+                    if (currentImage && allowedValues.includes(currentImage)) {
+                        initialImage = currentImage;
+                    } else if (defaultImage) {
+                        initialImage = defaultImage;
+                    } else if (allowedValues.length > 0) {
+                        initialImage = allowedValues[0];
+                    }
+                    setForm((prev) => ({ ...prev, image: initialImage }));
+                    setImageBaseline(initialImage);
+                } catch {
+                    setImageBaseline(s.image || s.docker_image || '');
+                    setAvailableDockerImages([]);
+                    setSpellDefaultDockerImage('');
+                }
+            }
+        } catch (error) {
+            console.error('Failed to fetch startup data:', error);
+            if (axios.isAxiosError(error) && error.code === 'ECONNABORTED') {
+                setLoadError(getApiErrorMessage(error, t, 'serverStartup.loadTimeout'));
+            } else if (error instanceof Error && error.message === 'Request timeout') {
+                setLoadError(t('serverStartup.loadTimeout'));
+            } else {
+                setLoadError(getApiErrorMessage(error, t, 'serverStartup.failedToFetchServer'));
+            }
+        } finally {
+            setLoading(false);
+        }
+    }, [uuidShort, canRead, t]);
+
+    React.useEffect(() => {
+        if (!permissionsLoading && !settingsLoading) {
+            if (canRead) {
+                fetchData();
+            }
+        }
+    }, [canRead, permissionsLoading, settingsLoading, fetchData]);
+
+    const handleRestoreDefault = () => {
+        if (defaultStartupCommand) {
+            setForm((prev) => ({ ...prev, startup: defaultStartupCommand }));
+            toast.info(t('serverStartup.defaultRestored'));
+        }
+    };
+
+    const handleSave = async () => {
+        setSaving(true);
+
+        let hasErrors = false;
+        const errors: Record<number, string> = {};
+        variables.forEach((v) => {
+            if (isEnabled(v.user_viewable)) {
+                const val = variableValues[v.variable_id] || '';
+                const err = validateVariableAgainstRules(val, v.rules || '');
+                if (err) {
+                    errors[v.variable_id] = err;
+                    hasErrors = true;
+                }
+            }
+        });
+        setVariableErrors(errors);
+
+        if (hasErrors) {
+            setSaving(false);
+            toast.error(t('serverStartup.pleaseFixErrors'));
+            return;
+        }
+
+        try {
+            const payload: {
+                startup: string;
+                image?: string;
+                variables: { variable_id: number; variable_value: string }[];
+            } = {
+                startup: form.startup,
+                variables: variables
+                    .filter((v) => isEnabled(v.user_editable))
+                    .map((v) => ({
+                        variable_id: v.variable_id,
+                        variable_value: variableValues[v.variable_id] || '',
+                    })),
+            };
+
+            if (canUpdateDockerImage) {
+                const allowedValues = availableDockerImages.map((img) => img.value);
+                if (!allowCustomDockerImage && allowedValues.length > 0 && !allowedValues.includes(form.image)) {
+                    toast.error(t('serverStartup.dockerImageMustBeFromList'));
+                    setSaving(false);
+                    return;
+                }
+                payload.image = form.image;
+            }
+
+            const { data } = await axios.put<{ success: boolean; message?: string }>(
+                `/api/user/servers/${uuidShort}`,
+                payload,
+            );
+            if (data.success) {
+                toast.success(t('serverStartup.saveSuccess'));
+                await fetchData();
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'serverStartup.saveError'));
+            }
+        } catch (error) {
+            const axiosError = error as AxiosError<{ message?: string }>;
+            const msg = getApiErrorMessage(axiosError, t, 'serverStartup.saveError');
+            toast.error(msg);
+            console.error('Save failed:', error);
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    const handleAddCustomVariable = async () => {
+        const name = customVariableForm.name.trim();
+        const envVariable = customVariableForm.env_variable.trim().toUpperCase();
+
+        if (!name || !envVariable) {
+            toast.error(t('serverStartup.customEnv.required'));
+            return;
+        }
+
+        if (!/^[A-Z_][A-Z0-9_]*$/.test(envVariable)) {
+            toast.error(t('serverStartup.customEnv.invalidEnv'));
+            return;
+        }
+
+        setCustomVariableSaving(true);
+        try {
+            const { data } = await axios.post<{ success: boolean; message?: string }>(
+                `/api/user/servers/${uuidShort}/custom-variables`,
+                {
+                    name,
+                    env_variable: envVariable,
+                    variable_value: customVariableForm.variable_value,
+                    is_encrypted: customVariableForm.is_encrypted,
+                },
+            );
+
+            if (data.success) {
+                toast.success(t('serverStartup.customEnv.added'));
+                setCustomVariableForm({ name: '', env_variable: '', variable_value: '', is_encrypted: false });
+                await fetchData();
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'serverStartup.customEnv.addFailed'));
+            }
+        } catch (error) {
+            const axiosError = error as AxiosError<{ message?: string }>;
+            toast.error(getApiErrorMessage(axiosError, t, 'serverStartup.customEnv.addFailed'));
+        } finally {
+            setCustomVariableSaving(false);
+        }
+    };
+
+    const handleDeleteCustomVariable = async (variable: CustomVariable) => {
+        setCustomVariableSaving(true);
+        try {
+            const { data } = await axios.delete<{ success: boolean; message?: string }>(
+                `/api/user/servers/${uuidShort}/custom-variables/${variable.id}`,
+            );
+
+            if (data.success) {
+                toast.success(t('serverStartup.customEnv.deleted'));
+                await fetchData();
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'serverStartup.customEnv.deleteFailed'));
+            }
+        } catch (error) {
+            const axiosError = error as AxiosError<{ message?: string }>;
+            toast.error(getApiErrorMessage(axiosError, t, 'serverStartup.customEnv.deleteFailed'));
+        } finally {
+            setCustomVariableSaving(false);
+        }
+    };
+
+    const selectedDockerImageLabel = availableDockerImages.find((img) => img.value === form.image)?.name || form.image;
+
+    const viewableVariables = variables.filter((v) => isEnabled(v.user_viewable));
+    const variableCount = viewableVariables.length + customVariables.length;
+    const hasChanges = () => {
+        if (!server) return false;
+        const startupChanged = form.startup !== (server.startup || '');
+        const imageChanged = canUpdateDockerImage && form.image !== imageBaseline;
+        const variablesChanged = variables
+            .filter((v) => isEnabled(v.user_editable))
+            .some((v) => variableValues[v.variable_id] !== (v.variable_value ?? ''));
+        return startupChanged || imageChanged || variablesChanged;
+    };
+    const unsaved = hasChanges();
+    const hasVariableErrors = Object.keys(variableErrors).length > 0;
+
+    if (permissionsLoading || settingsLoading) {
+        return <PageLoading />;
+    }
+
+    if (!canRead) {
+        return (
+            <div className='space-y-6'>
+                <ServerPageHeader title={t('serverStartup.title')} description={t('serverStartup.description')} />
+                <BlockedState
+                    title={t('common.accessDenied')}
+                    description={t('serverStartup.noStartupPermission')}
+                    actionLabel={t('common.goBack')}
+                    onAction={() => router.push(`/server/${uuidShort}`)}
+                />
+            </div>
+        );
+    }
+
+    if (loading && !server) {
+        return <PageLoading />;
+    }
+
+    if (!server && loadError) {
+        return (
+            <div className='space-y-6'>
+                <ServerPageHeader title={t('serverStartup.title')} description={t('serverStartup.description')} />
+                <ErrorState message={loadError} onRetry={() => void fetchData()} />
+            </div>
+        );
+    }
+
+    return (
+        <div key={pathname} className='space-y-6 pb-12 font-sans'>
+            <WidgetRenderer widgets={getWidgets('server-startup', 'top-of-page')} />
+
+            <ServerPageHeader
+                title={t('serverStartup.title')}
+                description={t('serverStartup.description')}
+                actions={
+                    <div className='flex w-full flex-wrap gap-2 sm:w-auto sm:flex-nowrap sm:items-center sm:gap-3'>
+                        <Button
+                            variant='plain'
+                            size='default'
+                            onClick={() => fetchData()}
+                            disabled={loading || saving}
+                            className='hover:border-border hover:bg-muted/60 order-2 border border-transparent bg-transparent text-xs sm:order-1'
+                            aria-label={t('common.refresh')}
+                        >
+                            <RefreshCw className={cn('h-3 w-3 sm:mr-2', loading && 'animate-spin')} />
+                            <span className='hidden sm:inline'>{t('common.refresh')}</span>
+                        </Button>
+                        <Button
+                            variant='default'
+                            size='default'
+                            onClick={handleSave}
+                            disabled={saving || !unsaved || hasVariableErrors}
+                            data-fp-save-shortcut
+                            loading={saving}
+                            className='order-1 min-w-0 flex-1 sm:order-2 sm:flex-none'
+                        >
+                            {saving ? (
+                                t('common.saving')
+                            ) : (
+                                <>
+                                    <Save className='mr-2 h-4 w-4' />
+                                    {t('common.saveChanges')}
+                                </>
+                            )}
+                        </Button>
+                    </div>
+                }
+            />
+            <WidgetRenderer widgets={getWidgets('server-startup', 'after-header')} />
+
+            <ServerSpellNoticeBanner uuidShort={uuidShort} />
+
+            <div className='grid grid-cols-1 gap-8 lg:grid-cols-12'>
+                <div className='space-y-8 lg:col-span-8'>
+                    <PageCard
+                        title={t('serverStartup.startupCommand')}
+                        description={t('serverStartup.startupHelp')}
+                        icon={Terminal}
+                        action={
+                            canRestoreStartup && (
+                                <Button variant='outline' size='sm' onClick={handleRestoreDefault}>
+                                    {t('serverStartup.restoreDefault')}
+                                </Button>
+                            )
+                        }
+                    >
+                        <div className='space-y-4'>
+                            <Textarea
+                                value={form.startup}
+                                onChange={(e) => setForm((prev) => ({ ...prev, startup: e.target.value }))}
+                                disabled={!canUpdateStartup || saving}
+                                className='min-h-35'
+                            />
+                        </div>
+                    </PageCard>
+                    <WidgetRenderer widgets={getWidgets('server-startup', 'after-startup-command')} />
+
+                    <PageCard
+                        title={t('serverStartup.variables')}
+                        description={t('serverStartup.variablesHelp')}
+                        icon={Settings}
+                        action={
+                            variableCount > 0 ? (
+                                <span className='text-muted-foreground text-xs tabular-nums'>
+                                    {variableCount}{' '}
+                                    {(variableCount === 1
+                                        ? t('serverStartup.variableSingular')
+                                        : t('serverStartup.variablePlural')
+                                    ).toLowerCase()}
+                                </span>
+                            ) : undefined
+                        }
+                    >
+                        {viewableVariables.length === 0 && customVariables.length === 0 ? (
+                            <div className='flex flex-col items-center justify-center gap-2 py-12 text-center'>
+                                <Settings className='text-muted-foreground h-5 w-5 opacity-60' />
+                                <p className='text-muted-foreground text-sm'>
+                                    {t('serverStartup.noVariablesConfigured')}
+                                </p>
+                            </div>
+                        ) : (
+                            <div className='grid grid-cols-1 gap-8 md:grid-cols-2 xl:grid-cols-3'>
+                                {viewableVariables.map((v) => (
+                                    <div key={v.variable_id} className='group/var space-y-3'>
+                                        <div className='ml-1 flex items-center justify-between'>
+                                            <div className='flex items-center gap-2.5'>
+                                                <div
+                                                    className={cn(
+                                                        'h-1.5 w-1.5 rounded-full transition-all duration-300',
+                                                        variableErrors[v.variable_id]
+                                                            ? 'bg-red-500'
+                                                            : 'bg-primary/50 group-hover/var:bg-primary',
+                                                    )}
+                                                />
+                                                <label className='text-muted-foreground group-hover/var:text-foreground text-xs font-semibold transition-colors'>
+                                                    {v.name}
+                                                </label>
+                                            </div>
+                                            {!isEnabled(v.user_editable) && (
+                                                <span className='text-muted-foreground bg-secondary/50 border-border/10 rounded-md border px-2 py-0.5 text-xs font-semibold'>
+                                                    {t('serverStartup.readOnly')}
+                                                </span>
+                                            )}
+                                        </div>
+
+                                        <div className='relative'>
+                                            <EggVariableInput
+                                                fieldType={v.field_type}
+                                                value={variableValues[v.variable_id] ?? ''}
+                                                onChange={(e) => {
+                                                    const val = e.target.value;
+                                                    setVariableValues((prev) => ({ ...prev, [v.variable_id]: val }));
+                                                    validateOneVariable(v, val);
+                                                }}
+                                                disabled={!isEnabled(v.user_editable) || saving}
+                                                error={!!variableErrors[v.variable_id]}
+                                                className={cn(!isEnabled(v.user_editable) && 'opacity-50 grayscale')}
+                                                placeholder={v.default_value || t('serverStartup.enterValue')}
+                                            />
+                                            <div className='text-muted-foreground/20 pointer-events-none absolute top-1/2 right-4 -translate-y-1/2 font-mono text-[11px] opacity-0 transition-opacity group-hover/var:opacity-100'>
+                                                {v.env_variable}
+                                            </div>
+                                        </div>
+
+                                        {variableErrors[v.variable_id] ? (
+                                            <p className='animate-in slide-in-from-left-2 ml-2 text-xs font-semibold text-red-500'>
+                                                {variableErrors[v.variable_id]}
+                                            </p>
+                                        ) : (
+                                            v.description && (
+                                                <p className='text-muted-foreground ml-2 line-clamp-1 text-xs font-semibold transition-all group-hover/var:line-clamp-none'>
+                                                    {v.description}
+                                                </p>
+                                            )
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+
+                        <div className='border-border/50 mt-10 space-y-6 border-t pt-8'>
+                            <div className='flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between'>
+                                <div>
+                                    <h3 className='text-sm font-medium'>{t('serverStartup.customEnv.title')}</h3>
+                                    <p className='text-muted-foreground mt-1 text-xs font-medium'>
+                                        {t('serverStartup.customEnv.description')}
+                                    </p>
+                                </div>
+                            </div>
+
+                            {customVariables.length > 0 && (
+                                <div className='grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3'>
+                                    {customVariables.map((variable) => (
+                                        <div
+                                            key={variable.id}
+                                            className='fp-surface-inset flex items-center justify-between gap-3 rounded-lg border p-4'
+                                        >
+                                            <div className='min-w-0'>
+                                                <p className='truncate text-xs font-medium'>{variable.name}</p>
+                                                <p className='text-muted-foreground/50 mt-1 truncate font-mono text-xs'>
+                                                    {variable.env_variable}={variable.variable_value}
+                                                </p>
+                                            </div>
+                                            {Number(variable.is_encrypted) === 1 && (
+                                                <Lock className='text-muted-foreground/50 h-3.5 w-3.5 shrink-0' />
+                                            )}
+                                            <Button
+                                                variant='outline'
+                                                size='sm'
+                                                onClick={() => handleDeleteCustomVariable(variable)}
+                                                disabled={!canManageCustomVariables || customVariableSaving}
+                                                className='shrink-0'
+                                                aria-label={t('serverStartup.customEnv.deleteAria', {
+                                                    name: variable.env_variable,
+                                                })}
+                                            >
+                                                <Trash2 className='h-3.5 w-3.5' />
+                                            </Button>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+
+                            {canManageCustomVariables && (
+                                <div className='bg-secondary/20 border-border/10 grid grid-cols-1 gap-3 rounded-lg border p-4 md:grid-cols-3'>
+                                    <Input
+                                        value={customVariableForm.name}
+                                        onChange={(e) =>
+                                            setCustomVariableForm((prev) => ({ ...prev, name: e.target.value }))
+                                        }
+                                        disabled={customVariableSaving}
+                                        placeholder={t('serverStartup.customEnv.namePlaceholder')}
+                                    />
+                                    <Input
+                                        value={customVariableForm.env_variable}
+                                        onChange={(e) =>
+                                            setCustomVariableForm((prev) => ({
+                                                ...prev,
+                                                env_variable: e.target.value.toUpperCase(),
+                                            }))
+                                        }
+                                        disabled={customVariableSaving}
+                                        placeholder={t('serverStartup.customEnv.envPlaceholder')}
+                                        className='font-mono text-sm'
+                                    />
+                                    <div className='flex gap-3'>
+                                        <Input
+                                            value={customVariableForm.variable_value}
+                                            onChange={(e) =>
+                                                setCustomVariableForm((prev) => ({
+                                                    ...prev,
+                                                    variable_value: e.target.value,
+                                                }))
+                                            }
+                                            disabled={customVariableSaving}
+                                            placeholder={t('serverStartup.customEnv.valuePlaceholder')}
+                                            className='font-mono text-sm'
+                                        />
+                                        <Button
+                                            aria-label={t('common.add')}
+                                            variant='default'
+                                            size='default'
+                                            onClick={handleAddCustomVariable}
+                                            disabled={customVariableSaving}
+                                            loading={customVariableSaving}
+                                            className='shrink-0'
+                                        >
+                                            <Plus className='h-4 w-4' />
+                                        </Button>
+                                    </div>
+                                    <label className='text-muted-foreground flex items-start gap-2 text-xs md:col-span-3'>
+                                        <input
+                                            type='checkbox'
+                                            checked={customVariableForm.is_encrypted}
+                                            onChange={(e) =>
+                                                setCustomVariableForm((prev) => ({
+                                                    ...prev,
+                                                    is_encrypted: e.target.checked,
+                                                }))
+                                            }
+                                            disabled={customVariableSaving}
+                                            className='bg-muted/40 mt-0.5 h-4 w-4 rounded border-white/20'
+                                        />
+                                        <span>{t('serverStartup.customEnv.encrypt')}</span>
+                                    </label>
+                                </div>
+                            )}
+                        </div>
+                    </PageCard>
+                    <WidgetRenderer widgets={getWidgets('server-startup', 'after-variables')} />
+                </div>
+
+                <div className='space-y-8 lg:col-span-4'>
+                    <PageCard
+                        title={t('serverStartup.dockerImage')}
+                        description={t('ui.server.startup.containerization')}
+                        icon={Container}
+                    >
+                        <div className='space-y-6'>
+                            {allowCustomDockerImage ? (
+                                <div className='space-y-2.5'>
+                                    <label className='text-sm font-medium'>{t('serverStartup.currentImage')}</label>
+                                    <Input
+                                        value={form.image}
+                                        onChange={(e) => setForm((prev) => ({ ...prev, image: e.target.value }))}
+                                        disabled={!canUpdateDockerImage || saving}
+                                        placeholder='ghcr.io/...'
+                                        className='font-mono text-sm'
+                                    />
+                                </div>
+                            ) : (
+                                <div className='space-y-2.5'>
+                                    <label className='text-sm font-medium'>{t('serverStartup.currentImage')}</label>
+                                    <div className='fp-surface-inset rounded-lg border px-3 py-2.5 text-xs'>
+                                        <p className='font-medium'>
+                                            {selectedDockerImageLabel || t('serverStartup.noDockerImageSelected')}
+                                        </p>
+                                        {form.image && selectedDockerImageLabel !== form.image && (
+                                            <p className='text-muted-foreground mt-1 truncate font-mono text-xs'>
+                                                {form.image}
+                                            </p>
+                                        )}
+                                    </div>
+                                    <p className='text-muted-foreground text-xs'>
+                                        {t('serverStartup.dockerImageListOnlyHelp')}
+                                    </p>
+                                </div>
+                            )}
+
+                            <div className='space-y-3'>
+                                <label className='text-sm font-medium'>{t('serverStartup.availableImages')}</label>
+                                {availableDockerImages.length === 0 ? (
+                                    <p className='text-muted-foreground text-xs'>
+                                        {t('serverStartup.noDockerImagesConfigured')}
+                                    </p>
+                                ) : (
+                                    <div className='scrollbar-hide max-h-50 space-y-2 overflow-y-auto pr-2'>
+                                        {availableDockerImages.map((image) => (
+                                            <div
+                                                role='button'
+                                                tabIndex={0}
+                                                onKeyDown={activateOnKey}
+                                                key={image.value}
+                                                onClick={() =>
+                                                    canUpdateDockerImage &&
+                                                    !saving &&
+                                                    setForm((prev) => ({ ...prev, image: image.value }))
+                                                }
+                                                className={cn(
+                                                    'group/img relative overflow-hidden rounded-lg border p-3 transition-all duration-300',
+                                                    canUpdateDockerImage
+                                                        ? 'cursor-pointer'
+                                                        : 'cursor-default opacity-80',
+                                                    form.image === image.value
+                                                        ? 'border-primary/40 bg-primary/10 ring-primary/20 ring-1 ring-inset'
+                                                        : 'bg-card/50 border-border/5 hover:border-border/20',
+                                                )}
+                                            >
+                                                <div className='relative z-10 flex items-center justify-between gap-3'>
+                                                    <div className='min-w-0'>
+                                                        <p
+                                                            className={cn(
+                                                                'truncate text-sm font-medium transition-colors',
+                                                                form.image === image.value
+                                                                    ? 'text-primary'
+                                                                    : 'text-foreground group-hover/img:text-foreground',
+                                                            )}
+                                                        >
+                                                            {image.name}
+                                                            {image.value === spellDefaultDockerImage && (
+                                                                <span className='text-muted-foreground ml-2 text-xs font-normal'>
+                                                                    ({t('serverStartup.spellDefaultDockerImage')})
+                                                                </span>
+                                                            )}
+                                                        </p>
+                                                        <p className='text-muted-foreground truncate font-mono text-xs'>
+                                                            {image.value}
+                                                        </p>
+                                                    </div>
+                                                    {form.image === image.value && (
+                                                        <div className='bg-primary h-1.5 w-1.5 shrink-0 rounded-full' />
+                                                    )}
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </PageCard>
+                    <WidgetRenderer widgets={getWidgets('server-startup', 'after-docker-image')} />
+
+                    {canChangeSpell && (
+                        <FormSection className='bg-primary/5 border-primary/10 group relative overflow-hidden'>
+                            <div className='relative z-10 flex items-center gap-5'>
+                                <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                                    <Zap className='h-4 w-4' />
+                                </div>
+                                <div className='space-y-1'>
+                                    <h3 className='text-base font-semibold tracking-tight'>
+                                        {t('serverStartup.softwareEnvironment')}
+                                    </h3>
+                                    <p className='text-muted-foreground text-xs font-semibold'>
+                                        {t('navigation.items.transferSpell')}
+                                    </p>
+                                </div>
+                            </div>
+
+                            <p className='text-muted-foreground/80 relative z-10 text-sm leading-relaxed font-medium'>
+                                {t('serverStartup.transferDescription')}
+                            </p>
+
+                            <Button
+                                onClick={() => {
+                                    if (unsaved && !window.confirm(t('common.unsavedChanges.leaveConfirm'))) return;
+                                    router.push(`/server/${uuidShort}/startup/transfer/spell`);
+                                }}
+                                className='bg-primary/10 hover:bg-primary/20 border-primary/20 text-primary w-full border'
+                                size='default'
+                                variant='outline'
+                            >
+                                {t('serverStartup.startTransfer')}
+                                <ChevronRight className='ml-2 h-4 w-4 transition-transform group-hover:translate-x-1' />
+                            </Button>
+                        </FormSection>
+                    )}
+                    <WidgetRenderer widgets={getWidgets('server-startup', 'after-spell-selection')} />
+                </div>
+            </div>
+            <WidgetRenderer widgets={getWidgets('server-startup', 'bottom-of-page')} />
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                onSave={() => void handleSave()}
+                onDiscard={() => {
+                    setVariableErrors({});
+                    void fetchData();
+                }}
+                saving={saving}
+                saveDisabled={hasVariableErrors}
+                description={hasVariableErrors ? t('common.unsavedChanges.invalidDescription') : undefined}
+            />
+        </div>
+    );
+}

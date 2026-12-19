@@ -1,0 +1,1439 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+'use client';
+
+import { activateOnKey } from '@/lib/a11y';
+import { PageLoading } from '@/components/featherui/PageLoading';
+import { DataTable, RowActionsMenu } from '@/components/featherui/DataTable';
+
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { useParams, useRouter, usePathname } from 'next/navigation';
+import axios from 'axios';
+import {
+    Plus,
+    Trash2,
+    Loader2,
+    Database as DatabaseIcon,
+    RefreshCw,
+    Search,
+    ChevronLeft,
+    ChevronRight,
+    ShieldAlert,
+    ExternalLink,
+    Eye,
+    Copy,
+    Globe,
+    AlertTriangle,
+    Download,
+    Upload,
+    Terminal,
+    Play,
+    CheckCircle2,
+    XCircle,
+    Clock,
+    Table2,
+    Settings2,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { useTranslation } from '@/contexts/TranslationContext';
+import { useSettings } from '@/contexts/SettingsContext';
+import { appendPmaAuthParams, preparePmaAuthContext, storePmaAuthContext } from '@/lib/pma-auth-context';
+import { useServerPermissions } from '@/hooks/useServerPermissions';
+import { usePluginWidgets } from '@/hooks/usePluginWidgets';
+import { cn, copyToClipboard as copyUtil, isEnabledUnlessExplicitlyFalse } from '@/lib/utils';
+
+import { Button } from '@/components/featherui/Button';
+import { Input } from '@/components/featherui/Input';
+import { ServerPageHeader } from '@/components/server/ServerPageHeader';
+import { ServerPageTips } from '@/components/server/ServerPageTips';
+import { EmptyState } from '@/components/featherui/EmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
+import { WidgetRenderer } from '@/components/server/WidgetRenderer';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Dialog, DialogTitle, DialogDescription, DialogHeader, DialogFooter } from '@/components/ui/dialog';
+
+import { Database, DatabasesResponse, Server } from '@/types/server';
+import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
+import { Sensitive } from '@/components/common/Sensitive';
+import { ListPagination } from '@/components/featherui/ListPagination';
+import { useQueryDialog } from '@/hooks/useQueryDialog';
+import { DatabaseCreateDialog } from './DatabaseCreateDialog';
+
+/** The table browser supports MySQL-compatible hosts only. */
+function isBrowsableDatabase(db: Database): boolean {
+    if (db.feathernest) {
+        return db.feathernest.browsable && db.feathernest.engine !== 'postgresql';
+    }
+    const type = (db.database_type ?? 'mysql').toLowerCase();
+    return type === 'mysql' || type === 'mariadb';
+}
+
+/** Export, import and the query runner need an SQL database the panel can reach. */
+function isSqlDatabase(db: Database): boolean {
+    if (db.feathernest) {
+        return db.feathernest.browsable;
+    }
+    return true;
+}
+
+export default function ServerDatabasesPage() {
+    const { t, locale } = useTranslation();
+    const { settings } = useSettings();
+    const params = useParams();
+    const router = useRouter();
+    const pathname = usePathname();
+    const uuidShort = params.uuidShort as string;
+
+    const { hasPermission, loading: permissionsLoading } = useServerPermissions(uuidShort);
+    const canRead = hasPermission('database.read');
+    const canCreate = hasPermission('database.create');
+    const canDelete = hasPermission('database.delete');
+    const canViewPassword = hasPermission('database.view_password');
+
+    const [databases, setDatabases] = useState<Database[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [server, setServer] = useState<Server | null>(null);
+
+    const { fetchWidgets, getWidgets } = usePluginWidgets('server-databases');
+    const [searchQuery, setSearchQuery] = useState('');
+    const [phpMyAdminInstalled, setPhpMyAdminInstalled] = useState(false);
+
+    const [pagination, setPagination] = useState({
+        current_page: 1,
+        total: 0,
+        last_page: 1,
+        per_page: 20,
+    });
+
+    const [viewDialogOpen, setViewDialogOpen] = useState(false);
+    const [confirmDeleteDialogOpen, setConfirmDeleteDialogOpen] = useState(false);
+    const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+    const [sensitiveWarningOpen, setSensitiveWarningOpen] = useState(false);
+
+    const [deletingId, setDeletingId] = useState<number | null>(null);
+    const [actionLoading, setActionLoading] = useState(false);
+    const [viewingDatabase, setViewingDatabase] = useState<Database | null>(null);
+    const [databaseToDelete, setDatabaseToDelete] = useState<Database | null>(null);
+    const [selectedIds, setSelectedIds] = useState<number[]>([]);
+    const [bulkAction, setBulkAction] = useState<{
+        title: string;
+        description: string;
+        action: () => Promise<void>;
+    } | null>(null);
+
+    const [showPassword, setShowPassword] = useState(false);
+    const [rememberSensitiveChoice, setRememberSensitiveChoice] = useState(false);
+
+    // Export
+    const [exportingId, setExportingId] = useState<number | null>(null);
+
+    // Import
+    const [importDialogOpen, setImportDialogOpen] = useState(false);
+    const [importTargetDb, setImportTargetDb] = useState<Database | null>(null);
+    const [importSql, setImportSql] = useState('');
+    const [importIgnoreErrors, setImportIgnoreErrors] = useState(false);
+    const [importing, setImporting] = useState(false);
+    const [importResult, setImportResult] = useState<{
+        executed_statements: number;
+        errors: string[];
+        success: boolean;
+    } | null>(null);
+    const importFileRef = useRef<HTMLInputElement>(null);
+
+    // Query
+    const [queryDialogOpen, setQueryDialogOpen] = useState(false);
+    const [queryTargetDb, setQueryTargetDb] = useState<Database | null>(null);
+    const [queryText, setQueryText] = useState('');
+    const [runningQuery, setRunningQuery] = useState(false);
+    const [queryResult, setQueryResult] = useState<{
+        type: 'select' | 'dml';
+        columns?: string[];
+        rows?: unknown[][];
+        row_count?: number;
+        affected_rows?: number;
+        truncated?: boolean;
+        execution_time_ms?: number;
+    } | null>(null);
+    const [queryError, setQueryError] = useState<string | null>(null);
+
+    const createDialog = useQueryDialog('create');
+
+    const [loadError, setLoadError] = useState<string | null>(null);
+
+    const fetchDatabases = useCallback(
+        async (page = pagination.current_page) => {
+            if (!uuidShort) return;
+
+            try {
+                setLoading(true);
+                // The server details and the phpMyAdmin check are extras: if either fails, still show the list.
+                const [databasesRes, serverRes, pmaRes] = await Promise.all([
+                    axios.get<DatabasesResponse>(`/api/user/servers/${uuidShort}/databases`, {
+                        params: {
+                            page,
+                            per_page: pagination.per_page,
+                            search: searchQuery || undefined,
+                        },
+                    }),
+                    axios
+                        .get<{ success: boolean; data: Server }>(`/api/user/servers/${uuidShort}`)
+                        .catch(() => ({ data: { success: false, data: null as unknown as Server } })),
+                    axios
+                        .get<{ success: boolean; data: { installed: boolean } }>(
+                            `/api/user/servers/${uuidShort}/databases/phpmyadmin/check`,
+                        )
+                        .catch(() => ({ data: { success: false, data: { installed: false } } })),
+                ]);
+                setLoadError(null);
+
+                if (databasesRes.data.success) {
+                    setDatabases(databasesRes.data.data.data);
+                    setSelectedIds([]);
+                    const p = databasesRes.data.data.pagination;
+                    setPagination({
+                        current_page: p.current_page,
+                        total: p.total,
+                        last_page: p.last_page,
+                        per_page: p.per_page,
+                    });
+                }
+
+                if (serverRes.data.success) {
+                    setServer(serverRes.data.data);
+                }
+
+                if (pmaRes.data.success) {
+                    setPhpMyAdminInstalled(pmaRes.data.data.installed || false);
+                }
+            } catch (error) {
+                console.error('Error fetching databases:', error);
+                setLoadError(getApiErrorMessage(error, t, 'serverDatabases.failedToFetch'));
+            } finally {
+                setLoading(false);
+            }
+        },
+        [uuidShort, searchQuery, pagination.current_page, pagination.per_page, t],
+    );
+
+    useEffect(() => {
+        fetchWidgets();
+    }, [fetchWidgets]);
+
+    useEffect(() => {
+        if (!permissionsLoading && !canRead) {
+            toast.error(t('serverDatabases.noDatabasePermission'));
+            router.push(`/server/${uuidShort}`);
+            return;
+        }
+
+        if (canRead) {
+            fetchDatabases();
+        }
+    }, [canRead, permissionsLoading, fetchDatabases, uuidShort, router, t]);
+
+    const handleDeleteDatabase = async () => {
+        if (!databaseToDelete) return;
+
+        try {
+            setDeletingId(databaseToDelete.id);
+            const { data } = await axios.delete(`/api/user/servers/${uuidShort}/databases/${databaseToDelete.id}`);
+            if (data.success) {
+                toast.success(t('serverDatabases.deleteSuccess'));
+                setConfirmDeleteDialogOpen(false);
+                fetchDatabases();
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'serverDatabases.deleteFailed'));
+            }
+        } catch (error) {
+            console.error('Error deleting database:', error);
+            toast.error(getApiErrorMessage(error, t, 'serverDatabases.deleteFailed'));
+        } finally {
+            setDeletingId(null);
+        }
+    };
+
+    const allSelected = databases.length > 0 && databases.every((db) => selectedIds.includes(db.id));
+
+    const toggleDatabaseSelection = (id: number) => {
+        setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    };
+
+    const toggleSelectAll = () => {
+        if (allSelected) {
+            setSelectedIds([]);
+        } else {
+            setSelectedIds(databases.map((db) => db.id));
+        }
+    };
+
+    const handleBulkDeleteResult = (data: {
+        success: boolean;
+        message?: string;
+        data?: { deleted_count?: number; failed_count?: number };
+    }) => {
+        if (!data.success) {
+            toast.error(getApiErrorMessageFromPayload(data, t, 'serverDatabases.bulkDeleteFailed'));
+            return;
+        }
+        const deleted = data.data?.deleted_count ?? 0;
+        const failed = data.data?.failed_count ?? 0;
+        if (failed > 0) {
+            toast.success(
+                t('serverDatabases.bulkDeletePartial', {
+                    deleted: String(deleted),
+                    failed: String(failed),
+                }),
+            );
+        } else {
+            toast.success(t('serverDatabases.bulkDeleteSuccess', { count: String(deleted) }));
+        }
+        setSelectedIds([]);
+        fetchDatabases();
+    };
+
+    const handleDeleteSelected = () => {
+        if (selectedIds.length === 0) return;
+        setBulkAction({
+            title: t('serverDatabases.confirmBulkDeleteTitle'),
+            description: t('serverDatabases.confirmBulkDeleteDescription', {
+                count: String(selectedIds.length),
+            }),
+            action: async () => {
+                const { data } = await axios.delete(`/api/user/servers/${uuidShort}/databases/bulk-delete`, {
+                    data: { ids: selectedIds },
+                });
+                handleBulkDeleteResult(data);
+            },
+        });
+        setBulkConfirmOpen(true);
+    };
+
+    const handleDeleteAll = () => {
+        setBulkAction({
+            title: t('serverDatabases.confirmDeleteAllTitle'),
+            description: t('serverDatabases.confirmDeleteAllDescription'),
+            action: async () => {
+                const { data } = await axios.delete(`/api/user/servers/${uuidShort}/databases/bulk-delete`, {
+                    data: { all: true },
+                });
+                handleBulkDeleteResult(data);
+            },
+        });
+        setBulkConfirmOpen(true);
+    };
+
+    const openViewDatabase = (db: Database) => {
+        setViewingDatabase(db);
+        const remembered = localStorage.getItem('featherpanel-remember-sensitive-info') === 'true';
+
+        if (remembered) {
+            setShowPassword(true);
+            setViewDialogOpen(true);
+        } else {
+            setSensitiveWarningOpen(true);
+        }
+    };
+
+    const confirmSensitiveWarning = () => {
+        if (rememberSensitiveChoice) {
+            localStorage.setItem('featherpanel-remember-sensitive-info', 'true');
+        }
+        setShowPassword(rememberSensitiveChoice);
+        setSensitiveWarningOpen(false);
+        setViewDialogOpen(true);
+    };
+
+    const handlePhpMyAdmin = async (db: Database) => {
+        try {
+            const { data } = await axios.post(`/api/user/servers/${uuidShort}/databases/${db.id}/phpmyadmin/token`);
+            if (data.success) {
+                storePmaAuthContext(preparePmaAuthContext(settings, t, locale));
+                window.open(appendPmaAuthParams(data.data.url, locale), '_blank');
+                toast.success(t('serverDatabases.openingPhpMyAdmin'));
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'serverDatabases.failedToOpenPhpMyAdmin'));
+            }
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'serverDatabases.failedToOpenPhpMyAdmin'));
+        }
+    };
+
+    const handleExportDatabase = async (db: Database) => {
+        setExportingId(db.id);
+        try {
+            const { data } = await axios.get(`/api/user/servers/${uuidShort}/databases/${db.id}/export`);
+            if (data?.success) {
+                const blob = new Blob([data.data.sql], { type: 'application/sql' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = data.data.filename || `${db.database}.sql`;
+                a.click();
+                URL.revokeObjectURL(url);
+                toast.success(t('serverDatabases.exportSuccess', { count: String(data.data.table_count) }));
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'serverDatabases.exportFailed'));
+            }
+        } catch (error) {
+            const axiosError = error as { response?: { data?: { message?: string } } };
+            toast.error(getApiErrorMessage(axiosError, t, 'serverDatabases.exportFailed'));
+        } finally {
+            setExportingId(null);
+        }
+    };
+
+    const openImportDialog = (db: Database) => {
+        setImportTargetDb(db);
+        setImportSql('');
+        setImportIgnoreErrors(false);
+        setImportResult(null);
+        setImportDialogOpen(true);
+    };
+
+    const handleImportFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => setImportSql(ev.target?.result as string);
+        reader.readAsText(file);
+    };
+
+    const handleImportDatabase = async () => {
+        if (!importTargetDb || !importSql.trim()) {
+            toast.error(t('serverDatabases.importEmptyPayload'));
+            return;
+        }
+        setImporting(true);
+        setImportResult(null);
+        try {
+            const { data } = await axios.post(`/api/user/servers/${uuidShort}/databases/${importTargetDb.id}/import`, {
+                sql: importSql,
+                ignore_errors: importIgnoreErrors,
+            });
+            if (data?.success) {
+                setImportResult(data.data);
+                if (data.data.success) {
+                    toast.success(t('serverDatabases.importSuccess', { count: String(data.data.executed_statements) }));
+                } else {
+                    toast.warning(
+                        t('serverDatabases.importCompleteWithErrors', { count: String(data.data.errors.length) }),
+                    );
+                }
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'serverDatabases.importFailed'));
+            }
+        } catch (error) {
+            const axiosError = error as { response?: { data?: { message?: string } } };
+            toast.error(getApiErrorMessage(axiosError, t, 'serverDatabases.importFailed'));
+        } finally {
+            setImporting(false);
+        }
+    };
+
+    const openQueryDialog = (db: Database) => {
+        setQueryTargetDb(db);
+        setQueryText('');
+        setQueryResult(null);
+        setQueryError(null);
+        setQueryDialogOpen(true);
+    };
+
+    const handleRunQuery = async () => {
+        if (!queryTargetDb || !queryText.trim()) {
+            toast.error(t('serverDatabases.queryEmptyPayload'));
+            return;
+        }
+        setRunningQuery(true);
+        setQueryResult(null);
+        setQueryError(null);
+        try {
+            const { data } = await axios.post(`/api/user/servers/${uuidShort}/databases/${queryTargetDb.id}/query`, {
+                query: queryText,
+            });
+            if (data?.success) {
+                setQueryResult(data.data);
+            } else {
+                setQueryError(getApiErrorMessageFromPayload(data, t, 'serverDatabases.queryFailed'));
+            }
+        } catch (error) {
+            const axiosError = error as { response?: { data?: { message?: string } } };
+            setQueryError(getApiErrorMessage(axiosError, t, 'serverDatabases.queryFailed'));
+        } finally {
+            setRunningQuery(false);
+        }
+    };
+
+    const copyToClipboard = (text: string) => copyUtil(text, t);
+    const getDatabaseDisplayHost = (db: Pick<Database, 'database_host' | 'database_subdomain'>) =>
+        db.database_subdomain || db.database_host || '';
+    const getDatabaseAddress = (db: Pick<Database, 'database_host' | 'database_subdomain' | 'database_port'>) => {
+        const host = getDatabaseDisplayHost(db);
+        if (!host) return '—';
+        return db.database_port ? `${host}:${db.database_port}` : host;
+    };
+
+    if (loading && databases.length === 0) {
+        return <PageLoading />;
+    }
+
+    const limitReached = !!server && server.database_limit > 0 && pagination.total >= server.database_limit;
+    const showHeaderCreateAction = canCreate && databases.length > 0;
+    const createBlockedReason =
+        server && server.database_limit === 0
+            ? t('serverDatabases.noDatabasesNoLimit')
+            : limitReached
+              ? t('serverDatabases.databaseLimitReached')
+              : null;
+
+    return (
+        <div key={pathname} className='space-y-6 pb-12'>
+            <WidgetRenderer widgets={getWidgets('server-databases', 'top-of-page')} />
+
+            <ServerPageHeader
+                title={t('serverDatabases.title')}
+                description={
+                    <div className='flex flex-wrap items-center gap-x-3 gap-y-2'>
+                        <span>{t('serverDatabases.description')}</span>
+                        {server && server.database_limit > 0 && (
+                            <span className='bg-primary/5 text-primary border-primary/20 inline-flex h-6 items-center rounded-md border px-2 text-xs font-semibold whitespace-nowrap'>
+                                {pagination.total} / {server.database_limit}
+                            </span>
+                        )}
+                    </div>
+                }
+                actions={
+                    <div className='flex w-full flex-wrap gap-2 sm:w-auto sm:flex-nowrap sm:items-center sm:gap-3'>
+                        {showHeaderCreateAction && (
+                            <Button
+                                size='default'
+                                disabled={limitReached || loading}
+                                onClick={() => createDialog.open()}
+                                className='order-1 min-w-0 flex-1 transition-all active:scale-95 sm:order-3 sm:flex-none'
+                            >
+                                <Plus className='mr-2 h-4 w-4' />
+                                {t('serverDatabases.createDatabase')}
+                            </Button>
+                        )}
+                        <Button
+                            variant='glass'
+                            size='default'
+                            onClick={() => fetchDatabases()}
+                            disabled={loading}
+                            className='order-2 sm:order-4'
+                            aria-label={t('serverDatabases.refresh')}
+                        >
+                            <RefreshCw className={cn('h-4 w-4 sm:mr-2', loading && 'animate-spin')} />
+                            <span className='hidden sm:inline'>{t('serverDatabases.refresh')}</span>
+                        </Button>
+                    </div>
+                }
+            />
+
+            {limitReached && (
+                <div className='fp-surface-inset rounded-lg border px-3.5 py-3 text-sm'>
+                    <div className='flex items-start gap-3'>
+                        <div className='mt-0.5 shrink-0'>
+                            <AlertTriangle className='h-4 w-4 text-amber-500' />
+                        </div>
+                        <div className='space-y-1'>
+                            <h3 className='text-foreground font-medium'>{t('serverDatabases.databaseLimitReached')}</h3>
+                            <p className='text-muted-foreground'>
+                                {t('serverDatabases.databaseLimitReachedDescription', {
+                                    limit: String(server?.database_limit || 0),
+                                })}
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            <WidgetRenderer widgets={getWidgets('server-databases', 'after-warning-banner')} />
+
+            <div className='space-y-6'>
+                <div className='flex flex-col gap-4 sm:flex-row sm:items-center'>
+                    <div className='group relative w-full min-w-0 flex-1'>
+                        <Search className='text-muted-foreground/80 group-focus-within:text-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
+                        <Input
+                            placeholder={t('serverDatabases.searchPlaceholder')}
+                            variant='surface'
+                            className='pl-9'
+                            value={searchQuery}
+                            onChange={(e) => setSearchQuery(e.target.value)}
+                        />
+                    </div>
+                </div>
+
+                {canDelete && databases.length > 0 && (
+                    <div className='fp-surface-solid flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3'>
+                        <div className='flex items-center gap-3'>
+                            <Checkbox
+                                checked={allSelected}
+                                onCheckedChange={toggleSelectAll}
+                                aria-label={t('serverDatabases.selectAll')}
+                            />
+                            <span className='text-sm font-medium'>
+                                {selectedIds.length > 0
+                                    ? t('serverDatabases.selectedCount', { count: String(selectedIds.length) })
+                                    : t('serverDatabases.selectAll')}
+                            </span>
+                        </div>
+                        {selectedIds.length > 0 && (
+                            <Button
+                                variant='destructive'
+                                size='sm'
+                                onClick={handleDeleteSelected}
+                                disabled={actionLoading}
+                            >
+                                <Trash2 className='mr-2 h-4 w-4' />
+                                {t('serverDatabases.deleteSelected')} ({selectedIds.length})
+                            </Button>
+                        )}
+                        {selectedIds.length === 0 && (
+                            <Button
+                                variant='ghost'
+                                size='sm'
+                                onClick={handleDeleteAll}
+                                disabled={loading || actionLoading || pagination.total === 0}
+                                className='text-red-500 hover:text-red-500'
+                            >
+                                <Trash2 className='mr-2 h-4 w-4' />
+                                {t('serverDatabases.deleteAll')}
+                            </Button>
+                        )}
+                    </div>
+                )}
+
+                <WidgetRenderer widgets={getWidgets('server-databases', 'before-databases-list')} />
+
+                {pagination.total > pagination.per_page && (
+                    <ListPagination
+                        page={pagination.current_page}
+                        totalPages={pagination.last_page}
+                        disabled={loading}
+                        onPageChange={(nextPage) => fetchDatabases(nextPage)}
+                        className='mb-4'
+                    />
+                )}
+
+                {loadError && databases.length === 0 ? (
+                    <ErrorState message={loadError} onRetry={() => fetchDatabases()} />
+                ) : databases.length === 0 ? (
+                    <EmptyState
+                        title={t('serverDatabases.noDatabases')}
+                        description={
+                            server?.database_limit === 0
+                                ? t('serverDatabases.noDatabasesNoLimit')
+                                : t('serverDatabases.noDatabasesDescription')
+                        }
+                        icon={DatabaseIcon}
+                        action={
+                            canCreate && server && server.database_limit > 0 ? (
+                                <Button size='default' onClick={() => createDialog.open()}>
+                                    <Plus className='mr-2 h-4 w-4' />
+                                    {t('serverDatabases.createDatabase')}
+                                </Button>
+                            ) : undefined
+                        }
+                    />
+                ) : (
+                    <DataTable
+                        rows={databases}
+                        rowKey={(db) => db.id}
+                        columns={[
+                            ...(canDelete
+                                ? [
+                                      {
+                                          key: 'select',
+                                          header: '',
+                                          className: 'w-10',
+                                          cell: (db: (typeof databases)[number]) => (
+                                              <Checkbox
+                                                  checked={selectedIds.includes(db.id)}
+                                                  onCheckedChange={() => toggleDatabaseSelection(db.id)}
+                                                  aria-label={db.database}
+                                              />
+                                          ),
+                                      },
+                                  ]
+                                : []),
+                            {
+                                key: 'name',
+                                header: t('serverDatabases.databaseName'),
+                                cell: (db) => (
+                                    <div className='flex min-w-0 items-center gap-3'>
+                                        <span className='fp-icon-tile flex h-9 w-9 shrink-0 items-center justify-center rounded-lg'>
+                                            <DatabaseIcon className='h-4 w-4' />
+                                        </span>
+                                        <div className='min-w-0'>
+                                            <p className='truncate font-medium'>{db.database}</p>
+                                            <p className='text-muted-foreground text-xs'>{db.database_type}</p>
+                                        </div>
+                                    </div>
+                                ),
+                            },
+                            {
+                                key: 'user',
+                                header: t('serverDatabases.username'),
+                                cell: (db) => <Sensitive>{db.username}</Sensitive>,
+                            },
+                            {
+                                key: 'host',
+                                header: t('serverDatabases.host'),
+                                cellClassName: 'font-mono text-xs',
+                                cell: (db) => <Sensitive>{getDatabaseAddress(db)}</Sensitive>,
+                            },
+                            {
+                                key: 'remote',
+                                header: t('serverDatabases.remote'),
+                                cell: (db) =>
+                                    db.remote === '%' ? (
+                                        <span className='inline-flex items-center gap-1.5 text-xs text-emerald-500'>
+                                            <Globe className='h-3 w-3' />
+                                            {t('serverDatabases.allHosts')}
+                                        </span>
+                                    ) : (
+                                        <span className='text-muted-foreground font-mono text-xs'>{db.remote}</span>
+                                    ),
+                            },
+                        ]}
+                        mobileCard={(db) => (
+                            <div className='flex min-w-0 items-start gap-3'>
+                                {canDelete && (
+                                    <Checkbox
+                                        checked={selectedIds.includes(db.id)}
+                                        onCheckedChange={() => toggleDatabaseSelection(db.id)}
+                                        aria-label={db.database}
+                                        className='mt-1'
+                                    />
+                                )}
+                                <div className='min-w-0 space-y-1'>
+                                    <p className='truncate font-medium'>{db.database}</p>
+                                    <p className='text-muted-foreground text-xs'>
+                                        {db.database_type ? `${db.database_type} · ` : ''}
+                                        <Sensitive>{db.username}</Sensitive>
+                                    </p>
+                                    <p className='text-muted-foreground font-mono text-xs'>
+                                        <Sensitive>{getDatabaseAddress(db)}</Sensitive>
+                                    </p>
+                                </div>
+                            </div>
+                        )}
+                        actions={(db) =>
+                            (canRead || canViewPassword || canDelete) && (
+                                <RowActionsMenu
+                                    items={[
+                                        {
+                                            label: t('serverDatabases.instance.manage'),
+                                            icon: Settings2,
+                                            onClick: () =>
+                                                router.push(`/server/${uuidShort}/databases/${db.id}/instance`),
+                                            hidden: !canRead || !db.feathernest,
+                                        },
+                                        {
+                                            label: t('serverDatabases.browse'),
+                                            icon: Table2,
+                                            onClick: () =>
+                                                router.push(`/server/${uuidShort}/databases/${db.id}/browse`),
+                                            hidden:
+                                                !canRead ||
+                                                !canViewPassword ||
+                                                !isBrowsableDatabase(db) ||
+                                                !isEnabledUnlessExplicitlyFalse(
+                                                    settings?.server_database_browser_enabled,
+                                                ),
+                                        },
+                                        {
+                                            label: t('serverDatabases.view'),
+                                            icon: Eye,
+                                            onClick: () => openViewDatabase(db),
+                                            hidden: !canViewPassword,
+                                        },
+                                        {
+                                            label: 'phpMyAdmin',
+                                            icon: ExternalLink,
+                                            onClick: () => handlePhpMyAdmin(db),
+                                            hidden:
+                                                !canViewPassword ||
+                                                !phpMyAdminInstalled ||
+                                                (!!db.feathernest && !isBrowsableDatabase(db)),
+                                        },
+                                        {
+                                            label: t('serverDatabases.exportSql'),
+                                            icon: exportingId === db.id ? Loader2 : Download,
+                                            onClick: () => handleExportDatabase(db),
+                                            disabled: exportingId === db.id,
+                                            hidden: !canViewPassword || !isSqlDatabase(db),
+                                            separated: true,
+                                        },
+                                        {
+                                            label: t('serverDatabases.importSql'),
+                                            icon: Upload,
+                                            onClick: () => openImportDialog(db),
+                                            hidden: !canViewPassword || !isSqlDatabase(db),
+                                        },
+                                        {
+                                            label: t('serverDatabases.runQuery'),
+                                            icon: Terminal,
+                                            onClick: () => openQueryDialog(db),
+                                            hidden: !canViewPassword || !isSqlDatabase(db),
+                                        },
+                                        {
+                                            label: t('serverDatabases.confirmDelete'),
+                                            icon: Trash2,
+                                            destructive: true,
+                                            separated: true,
+                                            hidden: !canDelete,
+                                            onClick: () => {
+                                                setDatabaseToDelete(db);
+                                                setConfirmDeleteDialogOpen(true);
+                                            },
+                                        },
+                                    ]}
+                                />
+                            )
+                        }
+                    />
+                )}
+
+                <WidgetRenderer widgets={getWidgets('server-databases', 'after-databases-list')} />
+
+                {pagination.total > pagination.per_page && (
+                    <div className='border-border/40 flex items-center justify-between border-t px-6 py-8'>
+                        <p className='text-muted-foreground text-sm font-semibold'>
+                            {t('serverActivities.pagination.showing', {
+                                from: String((pagination.current_page - 1) * pagination.per_page + 1),
+                                to: String(Math.min(pagination.current_page * pagination.per_page, pagination.total)),
+                                total: String(pagination.total),
+                            })}
+                        </p>
+                        <div className='flex items-center gap-3'>
+                            <Button
+                                aria-label={t('common.previousPage')}
+                                variant='glass'
+                                size='sm'
+                                disabled={pagination.current_page === 1 || loading}
+                                onClick={() => {
+                                    setPagination((p) => ({ ...p, current_page: p.current_page - 1 }));
+                                    fetchDatabases(pagination.current_page - 1);
+                                }}
+                                className='h-10 w-10 rounded-lg p-0'
+                            >
+                                <ChevronLeft className='h-5 w-5' />
+                            </Button>
+                            <span className='fp-icon-tile flex h-9 min-w-12 items-center justify-center rounded-lg border px-4 text-sm font-semibold'>
+                                {pagination.current_page} / {pagination.last_page}
+                            </span>
+                            <Button
+                                aria-label={t('common.nextPage')}
+                                variant='glass'
+                                size='sm'
+                                disabled={pagination.current_page === pagination.last_page || loading}
+                                onClick={() => {
+                                    setPagination((p) => ({ ...p, current_page: p.current_page + 1 }));
+                                    fetchDatabases(pagination.current_page + 1);
+                                }}
+                                className='h-10 w-10 rounded-lg p-0'
+                            >
+                                <ChevronRight className='h-5 w-5' />
+                            </Button>
+                        </div>
+                    </div>
+                )}
+            </div>
+
+            <Dialog open={bulkConfirmOpen} onClose={() => setBulkConfirmOpen(false)} className='max-w-lg'>
+                <div className='space-y-6 p-2'>
+                    <DialogHeader>
+                        <div className='flex items-center gap-4'>
+                            <div className='fp-surface-inset flex h-10 w-10 items-center justify-center rounded-lg border'>
+                                <Trash2 className='h-5 w-5 text-red-500' />
+                            </div>
+                            <div className='space-y-0.5'>
+                                <DialogTitle>{bulkAction?.title}</DialogTitle>
+                                <DialogDescription>{bulkAction?.description}</DialogDescription>
+                            </div>
+                        </div>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button
+                            variant='ghost'
+                            className='flex-1'
+                            onClick={() => setBulkConfirmOpen(false)}
+                            disabled={actionLoading}
+                        >
+                            {t('common.cancel')}
+                        </Button>
+                        <Button
+                            variant='destructive'
+                            className='flex-1'
+                            disabled={actionLoading}
+                            onClick={async () => {
+                                if (!bulkAction) return;
+                                setActionLoading(true);
+                                try {
+                                    await bulkAction.action();
+                                    setBulkConfirmOpen(false);
+                                } catch (error) {
+                                    toast.error(getApiErrorMessage(error, t, 'serverDatabases.bulkDeleteFailed'));
+                                } finally {
+                                    setActionLoading(false);
+                                }
+                            }}
+                        >
+                            {actionLoading ? <Loader2 className='h-5 w-5 animate-spin' /> : t('common.confirm')}
+                        </Button>
+                    </DialogFooter>
+                </div>
+            </Dialog>
+
+            <Dialog open={sensitiveWarningOpen} onClose={() => setSensitiveWarningOpen(false)} className='max-w-md'>
+                <div className='space-y-6 p-2'>
+                    <DialogHeader className='text-center'>
+                        <ShieldAlert className='mx-auto mb-2 h-6 w-6 text-amber-600 dark:text-amber-400' />
+                        <DialogTitle>{t('serverDatabases.sensitiveInfoWarning')}</DialogTitle>
+                        <DialogDescription>{t('serverDatabases.sensitiveInfoDescription')}</DialogDescription>
+                    </DialogHeader>
+
+                    <div
+                        className='fp-surface fp-surface-interactive group mx-1 flex cursor-pointer items-center gap-4 rounded-lg border p-5'
+                        onClick={() => setRememberSensitiveChoice(!rememberSensitiveChoice)}
+                    >
+                        <Checkbox
+                            id='remember-choice'
+                            checked={rememberSensitiveChoice}
+                            onCheckedChange={(checked) => setRememberSensitiveChoice(checked === true)}
+                            className='h-6 w-6'
+                        />
+                        <div className='space-y-0.5'>
+                            <label
+                                htmlFor='remember-choice'
+                                className='group-hover:text-primary block cursor-pointer text-sm leading-tight font-semibold transition-colors'
+                            >
+                                {t('serverDatabases.rememberChoice')}
+                            </label>
+                            <p className='text-muted-foreground text-xs font-medium'>
+                                {t('serverDatabases.skipWarningInFuture')}
+                            </p>
+                        </div>
+                    </div>
+
+                    <DialogFooter className='gap-3'>
+                        <Button variant='ghost' className='flex-1' onClick={() => setSensitiveWarningOpen(false)}>
+                            {t('common.cancel')}
+                        </Button>
+                        <Button className='flex-1' onClick={confirmSensitiveWarning}>
+                            {t('serverDatabases.viewDatabase')}
+                        </Button>
+                    </DialogFooter>
+                </div>
+            </Dialog>
+
+            <Dialog open={viewDialogOpen} onClose={() => setViewDialogOpen(false)} className='max-w-2xl'>
+                {viewingDatabase && (
+                    <div className='space-y-6 p-2'>
+                        <DialogHeader>
+                            <div className='flex items-center gap-4'>
+                                <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                                    <DatabaseIcon className='h-4 w-4' />
+                                </div>
+                                <div className='space-y-0.5'>
+                                    <DialogTitle>{viewingDatabase.database}</DialogTitle>
+                                    <DialogDescription>{t('serverDatabases.databaseCredentials')}</DialogDescription>
+                                </div>
+                            </div>
+                        </DialogHeader>
+
+                        <div className='space-y-6 px-1'>
+                            <div className='fp-surface-inset space-y-4 rounded-lg border p-4'>
+                                <h3 className='text-sm font-semibold'>{t('serverDatabases.connectionDetails')}</h3>
+                                <div className='grid grid-cols-1 gap-4 sm:grid-cols-3'>
+                                    {[
+                                        {
+                                            label: t('serverDatabases.host'),
+                                            value: getDatabaseDisplayHost(viewingDatabase),
+                                            copyValue: getDatabaseDisplayHost(viewingDatabase),
+                                        },
+                                        {
+                                            label: t('serverDatabases.port'),
+                                            value: String(viewingDatabase.database_port),
+                                            copyValue: String(viewingDatabase.database_port),
+                                        },
+                                        {
+                                            label: t('serverDatabases.type'),
+                                            value: viewingDatabase.database_type,
+                                            copyValue: viewingDatabase.database_type,
+                                        },
+                                    ].map((item, i) => (
+                                        <div key={i} className='space-y-2'>
+                                            <label className='text-muted-foreground text-xs font-medium'>
+                                                {item.label}
+                                            </label>
+                                            <div className='group relative'>
+                                                <Input
+                                                    readOnly
+                                                    data-fp-sensitive={i < 2 ? '' : undefined}
+                                                    value={item.value || 'N/A'}
+                                                    className='pr-10 font-mono text-sm'
+                                                />
+                                                <Button
+                                                    aria-label={t('common.copy')}
+                                                    variant='ghost'
+                                                    size='sm'
+                                                    className='absolute top-1/2 right-1 h-7 w-7 -translate-y-1/2 p-0'
+                                                    onClick={() => copyToClipboard(item.copyValue || '')}
+                                                >
+                                                    <Copy className='h-3.5 w-3.5' />
+                                                </Button>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+
+                            <div className='fp-surface-inset space-y-4 rounded-lg border p-4'>
+                                <h3 className='text-sm font-semibold'>{t('serverDatabases.loginCredentials')}</h3>
+                                <div className='grid grid-cols-1 gap-4 sm:grid-cols-2'>
+                                    <div className='space-y-2'>
+                                        <label className='text-muted-foreground text-xs font-medium'>
+                                            {t('serverDatabases.username')}
+                                        </label>
+                                        <div className='group relative'>
+                                            <Input
+                                                readOnly
+                                                data-fp-sensitive=''
+                                                value={viewingDatabase.username}
+                                                className='pr-10 font-mono text-sm'
+                                            />
+                                            <Button
+                                                aria-label={t('common.copy')}
+                                                variant='ghost'
+                                                size='sm'
+                                                className='absolute top-1/2 right-1 h-7 w-7 -translate-y-1/2 p-0'
+                                                onClick={() => copyToClipboard(viewingDatabase.username)}
+                                            >
+                                                <Copy className='h-3.5 w-3.5' />
+                                            </Button>
+                                        </div>
+                                    </div>
+                                    <div className='space-y-2'>
+                                        <div className='flex items-center justify-between'>
+                                            <label className='text-muted-foreground text-xs font-medium'>
+                                                {t('serverDatabases.password')}
+                                            </label>
+                                            <button
+                                                className='text-primary text-xs font-medium hover:underline'
+                                                onClick={() => setShowPassword(!showPassword)}
+                                            >
+                                                {showPassword ? t('common.hide') : t('common.show')}
+                                            </button>
+                                        </div>
+                                        <div className='group relative'>
+                                            <Input
+                                                readOnly
+                                                type={showPassword ? 'text' : 'password'}
+                                                data-fp-sensitive=''
+                                                value={viewingDatabase.password || ''}
+                                                className='pr-10 font-mono text-sm'
+                                            />
+                                            <Button
+                                                aria-label={t('common.copy')}
+                                                variant='ghost'
+                                                size='sm'
+                                                className='absolute top-1/2 right-1 h-7 w-7 -translate-y-1/2 p-0'
+                                                onClick={() => copyToClipboard(viewingDatabase.password || '')}
+                                            >
+                                                <Copy className='h-3.5 w-3.5' />
+                                            </Button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <DialogFooter className='flex-col gap-4 sm:flex-row'>
+                            <Button
+                                variant='ghost'
+                                onClick={() => {
+                                    localStorage.removeItem('featherpanel-remember-sensitive-info');
+                                    toast.success(t('serverDatabases.rememberedChoiceCleared'));
+                                }}
+                                className='text-xs font-semibold opacity-40 transition-opacity hover:opacity-100 sm:mr-auto'
+                            >
+                                {t('serverDatabases.resetWarning')}
+                            </Button>
+                            <Button
+                                size='default'
+                                className='px-10 font-semibold'
+                                onClick={() => setViewDialogOpen(false)}
+                            >
+                                {t('common.close')}
+                            </Button>
+                        </DialogFooter>
+                    </div>
+                )}
+            </Dialog>
+
+            <Dialog
+                open={confirmDeleteDialogOpen}
+                onClose={() => setConfirmDeleteDialogOpen(false)}
+                className='max-w-md'
+            >
+                <div className='space-y-6 p-2'>
+                    <DialogHeader className='text-center'>
+                        <Trash2 className='mx-auto mb-2 h-6 w-6 text-red-500' />
+                        <DialogTitle>{t('serverDatabases.confirmDeleteTitle')}</DialogTitle>
+                        <DialogDescription>
+                            {t('serverDatabases.confirmDeleteDescription', {
+                                database: databaseToDelete?.database || '',
+                            })}
+                        </DialogDescription>
+                    </DialogHeader>
+
+                    <div className='py-2 text-center'>
+                        <p className='text-xs font-medium text-red-500'>{t('common.actionsCannotBeUndone')}</p>
+                    </div>
+
+                    <DialogFooter className='gap-3'>
+                        <Button variant='ghost' className='flex-1' onClick={() => setConfirmDeleteDialogOpen(false)}>
+                            {t('common.cancel')}
+                        </Button>
+                        <Button
+                            variant='destructive'
+                            className='flex-1'
+                            onClick={handleDeleteDatabase}
+                            disabled={deletingId !== null}
+                        >
+                            {deletingId !== null ? (
+                                <Loader2 className='h-5 w-5 animate-spin' />
+                            ) : (
+                                t('serverDatabases.confirmDelete')
+                            )}
+                        </Button>
+                    </DialogFooter>
+                </div>
+            </Dialog>
+            {/* Import SQL Dialog */}
+            <Dialog
+                open={importDialogOpen}
+                onClose={() => {
+                    if (!importing) {
+                        setImportDialogOpen(false);
+                        setImportResult(null);
+                    }
+                }}
+                className='max-w-2xl'
+            >
+                <div className='space-y-6 p-2'>
+                    <DialogHeader>
+                        <div className='flex items-center gap-4'>
+                            <div className='fp-surface-inset flex h-10 w-10 items-center justify-center rounded-lg border'>
+                                <Upload className='h-5 w-5 text-amber-600 dark:text-amber-400' />
+                            </div>
+                            <div className='space-y-0.5'>
+                                <DialogTitle>{t('serverDatabases.importSqlTitle')}</DialogTitle>
+                                <DialogDescription>{importTargetDb?.database}</DialogDescription>
+                            </div>
+                        </div>
+                    </DialogHeader>
+
+                    {importResult ? (
+                        <div className='space-y-4'>
+                            <div
+                                className={`flex items-start gap-4 rounded-lg border p-5 ${importResult.success ? 'border-emerald-500/20 bg-emerald-500/10' : 'border-amber-500/20 bg-amber-500/10'}`}
+                            >
+                                {importResult.success ? (
+                                    <CheckCircle2 className='mt-0.5 h-6 w-6 shrink-0 text-emerald-500' />
+                                ) : (
+                                    <XCircle className='mt-0.5 h-6 w-6 shrink-0 text-amber-600 dark:text-amber-400' />
+                                )}
+                                <div>
+                                    <p className='text-sm font-semibold'>
+                                        {importResult.success
+                                            ? t('serverDatabases.importSuccessLabel')
+                                            : t('serverDatabases.importCompleteWithErrorsLabel')}
+                                    </p>
+                                    <p className='text-muted-foreground text-sm'>
+                                        {t('serverDatabases.statementsExecuted', {
+                                            count: String(importResult.executed_statements),
+                                        })}
+                                    </p>
+                                </div>
+                            </div>
+                            {importResult.errors.length > 0 && (
+                                <div className='border-destructive/20 bg-destructive/5 max-h-48 space-y-2 overflow-y-auto rounded-lg border p-4'>
+                                    <p className='text-destructive/70 text-xs font-semibold'>
+                                        {t('serverDatabases.errorsHeader')}
+                                    </p>
+                                    {importResult.errors.map((err, i) => (
+                                        <p key={i} className='text-destructive/80 font-mono text-xs'>
+                                            {err}
+                                        </p>
+                                    ))}
+                                </div>
+                            )}
+                            <DialogFooter>
+                                <Button
+                                    onClick={() => {
+                                        setImportResult(null);
+                                        setImportSql('');
+                                    }}
+                                    variant='ghost'
+                                    className='flex-1'
+                                >
+                                    {t('serverDatabases.importAgain')}
+                                </Button>
+                                <Button onClick={() => setImportDialogOpen(false)} className='flex-1'>
+                                    {t('common.close')}
+                                </Button>
+                            </DialogFooter>
+                        </div>
+                    ) : (
+                        <>
+                            <div
+                                role='button'
+                                tabIndex={0}
+                                onKeyDown={activateOnKey}
+                                className='border-border/60 bg-muted/40 hover:border-border flex cursor-pointer flex-col items-center justify-center gap-3 rounded-lg border-2 border-dashed p-5 transition-colors'
+                                onClick={() => importFileRef.current?.click()}
+                            >
+                                <Upload className='text-muted-foreground h-7 w-7' />
+                                <p className='text-muted-foreground text-sm'>{t('serverDatabases.clickToUploadSql')}</p>
+                                <input
+                                    ref={importFileRef}
+                                    type='file'
+                                    accept='.sql,text/plain'
+                                    className='hidden'
+                                    onChange={handleImportFileChange}
+                                />
+                            </div>
+                            <div className='text-muted-foreground flex items-center gap-3 text-xs'>
+                                <div className='bg-border h-px flex-1' />
+                                <span>{t('serverDatabases.orPasteSql')}</span>
+                                <div className='bg-border h-px flex-1' />
+                            </div>
+                            <textarea
+                                className='fp-surface-inset text-foreground placeholder:text-muted-foreground focus:ring-primary min-h-[160px] w-full resize-none rounded-lg border p-3 font-mono text-xs focus:ring-1 focus:outline-none'
+                                placeholder='-- Paste your SQL here...'
+                                value={importSql}
+                                onChange={(e) => setImportSql(e.target.value)}
+                                disabled={importing}
+                            />
+                            <button
+                                type='button'
+                                className='border-border/40 fp-surface hover:bg-accent/30 flex w-full items-center gap-3 rounded-lg border p-4 text-left transition-colors'
+                                onClick={() => setImportIgnoreErrors(!importIgnoreErrors)}
+                            >
+                                <Checkbox
+                                    checked={importIgnoreErrors}
+                                    onCheckedChange={(c) => setImportIgnoreErrors(c)}
+                                />
+                                <div>
+                                    <p className='text-sm font-semibold'>{t('serverDatabases.continueOnErrors')}</p>
+                                    <p className='text-muted-foreground text-xs'>
+                                        {t('serverDatabases.continueOnErrorsHelp')}
+                                    </p>
+                                </div>
+                            </button>
+                            <DialogFooter className='gap-3'>
+                                <Button
+                                    variant='ghost'
+                                    onClick={() => setImportDialogOpen(false)}
+                                    disabled={importing}
+                                    className='flex-1'
+                                >
+                                    {t('common.cancel')}
+                                </Button>
+                                <Button
+                                    onClick={handleImportDatabase}
+                                    disabled={importing || !importSql.trim()}
+                                    className='flex-1'
+                                >
+                                    {importing ? (
+                                        <Loader2 className='h-5 w-5 animate-spin' />
+                                    ) : (
+                                        <>
+                                            <Upload className='mr-2 h-4 w-4' />
+                                            {t('serverDatabases.import')}
+                                        </>
+                                    )}
+                                </Button>
+                            </DialogFooter>
+                        </>
+                    )}
+                </div>
+            </Dialog>
+
+            {/* Run Query Dialog */}
+            <Dialog
+                open={queryDialogOpen}
+                onClose={() => {
+                    if (!runningQuery) setQueryDialogOpen(false);
+                }}
+                className='max-w-4xl'
+            >
+                <div className='space-y-5 p-2'>
+                    <DialogHeader>
+                        <div className='flex items-center gap-4'>
+                            <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                                <Terminal className='h-4 w-4' />
+                            </div>
+                            <div className='space-y-0.5'>
+                                <DialogTitle>{t('serverDatabases.runQueryTitle')}</DialogTitle>
+                                <DialogDescription>{queryTargetDb?.database}</DialogDescription>
+                            </div>
+                        </div>
+                    </DialogHeader>
+
+                    <div className='relative'>
+                        <textarea
+                            className='fp-surface-inset text-foreground placeholder:text-muted-foreground focus:ring-primary/50 min-h-[120px] w-full resize-none rounded-lg border p-4 font-mono text-sm focus:ring-1 focus:outline-none'
+                            placeholder='SELECT * FROM your_table LIMIT 10;'
+                            value={queryText}
+                            onChange={(e) => setQueryText(e.target.value)}
+                            disabled={runningQuery}
+                            onKeyDown={(e) => {
+                                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                    e.preventDefault();
+                                    handleRunQuery();
+                                }
+                            }}
+                        />
+                        <Button
+                            size='sm'
+                            onClick={handleRunQuery}
+                            disabled={runningQuery || !queryText.trim()}
+                            className='bg-primary hover:bg-primary/90 absolute right-3 bottom-3 h-8 gap-1.5 text-xs font-semibold text-white'
+                        >
+                            {runningQuery ? (
+                                <Loader2 className='h-3.5 w-3.5 animate-spin' />
+                            ) : (
+                                <Play className='h-3.5 w-3.5' />
+                            )}
+                            {runningQuery ? t('serverDatabases.running') : t('serverDatabases.runWithShortcut')}
+                        </Button>
+                    </div>
+
+                    {queryError && (
+                        <div className='border-destructive/20 bg-destructive/5 flex items-start gap-3 rounded-lg border p-4'>
+                            <XCircle className='text-destructive mt-0.5 h-5 w-5 shrink-0' />
+                            <p className='text-destructive/90 font-mono text-sm'>{queryError}</p>
+                        </div>
+                    )}
+
+                    {queryResult && (
+                        <div className='space-y-3'>
+                            <div className='text-muted-foreground flex items-center gap-4 text-xs'>
+                                <span className='flex items-center gap-1.5'>
+                                    <Clock className='h-3.5 w-3.5' />
+                                    {queryResult.execution_time_ms}ms
+                                </span>
+                                {queryResult.type === 'select' ? (
+                                    <span className='flex items-center gap-1.5'>
+                                        <CheckCircle2 className='h-3.5 w-3.5 text-emerald-500' />
+                                        {t('serverDatabases.rowsReturned', { count: String(queryResult.row_count) })}
+                                        {queryResult.truncated && (
+                                            <span className='font-semibold text-amber-600 dark:text-amber-400'>
+                                                {t('serverDatabases.truncatedTo', { limit: '500' })}
+                                            </span>
+                                        )}
+                                    </span>
+                                ) : (
+                                    <span className='flex items-center gap-1.5'>
+                                        <CheckCircle2 className='h-3.5 w-3.5 text-emerald-500' />
+                                        {t('serverDatabases.rowsAffected', {
+                                            count: String(queryResult.affected_rows),
+                                        })}
+                                    </span>
+                                )}
+                            </div>
+
+                            {queryResult.type === 'select' && queryResult.columns && queryResult.rows && (
+                                <div className='border-border/40 max-h-[340px] overflow-auto rounded-lg border'>
+                                    <table className='w-full border-collapse text-xs'>
+                                        <thead className='bg-card sticky top-0 z-10'>
+                                            <tr>
+                                                {queryResult.columns.map((col, i) => (
+                                                    <th
+                                                        key={i}
+                                                        className='text-muted-foreground border-border/40 border-b px-3 py-2 text-left font-semibold whitespace-nowrap'
+                                                    >
+                                                        {col}
+                                                    </th>
+                                                ))}
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {queryResult.rows.map((row, ri) => (
+                                                <tr
+                                                    key={ri}
+                                                    className='border-border/20 hover:bg-muted/60 border-b transition-colors'
+                                                >
+                                                    {(row as unknown[]).map((cell, ci) => (
+                                                        <td
+                                                            key={ci}
+                                                            className='max-w-[240px] truncate px-3 py-2 font-mono whitespace-nowrap'
+                                                        >
+                                                            {cell === null ? (
+                                                                <span className='text-muted-foreground italic'>
+                                                                    NULL
+                                                                </span>
+                                                            ) : (
+                                                                String(cell)
+                                                            )}
+                                                        </td>
+                                                    ))}
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+
+                            {queryResult.type === 'dml' && (
+                                <div className='flex items-center gap-3 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-4'>
+                                    <CheckCircle2 className='h-5 w-5 text-emerald-500' />
+                                    <p className='text-sm font-semibold text-emerald-500'>
+                                        {t('serverDatabases.queryExecuted', {
+                                            count: String(queryResult.affected_rows),
+                                        })}
+                                    </p>
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    <DialogFooter>
+                        <Button variant='ghost' onClick={() => setQueryDialogOpen(false)} disabled={runningQuery}>
+                            {t('common.close')}
+                        </Button>
+                    </DialogFooter>
+                </div>
+            </Dialog>
+
+            {canCreate && (
+                <DatabaseCreateDialog
+                    uuidShort={uuidShort}
+                    open={createDialog.isOpen}
+                    onOpenChange={createDialog.onOpenChange}
+                    blockedReason={createBlockedReason}
+                    onCreated={() => fetchDatabases()}
+                />
+            )}
+            <WidgetRenderer widgets={getWidgets('server-databases', 'bottom-of-page')} />
+            <ServerPageTips page='databases' />
+        </div>
+    );
+}

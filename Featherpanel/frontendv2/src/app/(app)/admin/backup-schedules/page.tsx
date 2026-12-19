@@ -1,0 +1,298 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+'use client';
+
+import { AdminListToolbar } from '@/components/admin/AdminListToolbar';
+import { TipCard, TipGrid } from '@/components/featherui/TipCard';
+import { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import axios from 'axios';
+import { useTranslation } from '@/contexts/TranslationContext';
+import { getApiErrorMessage } from '@/lib/api-errors';
+import { PageHeader } from '@/components/featherui/PageHeader';
+import { Button } from '@/components/featherui/Button';
+import { ResourceCard, ResourceTable, type ResourceBadge } from '@/components/featherui/ResourceCard';
+import { TableSkeleton } from '@/components/featherui/TableSkeleton';
+import { EmptyState } from '@/components/featherui/EmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
+import { usePersistedListFilters } from '@/hooks/usePersistedListFilters';
+import { toast } from 'sonner';
+import {
+    Archive,
+    Plus,
+    Pencil,
+    Trash2,
+    Play,
+    History,
+    RefreshCw,
+    HelpCircle,
+    CalendarClock,
+    Shield,
+} from 'lucide-react';
+import { ListPagination } from '@/components/featherui/ListPagination';
+import { BackupScheduleCalendar } from '@/components/admin/backups/BackupScheduleCalendar';
+
+type Policy = {
+    id: number;
+    name: string;
+    scope_type: string;
+    is_active: number;
+    is_processing: number;
+    next_run_at: string | null;
+    last_run_at: string | null;
+    target_count: number;
+    latest_run?: { status: string } | null;
+};
+
+const FILTERS_KEY = 'featherpanel_admin_backup_schedules_filters_v1';
+const FILTERS_DEFAULTS = { searchQuery: '', page: 1, pageSize: 10 };
+
+export default function AdminBackupSchedulesPage() {
+    const { t } = useTranslation();
+    const router = useRouter();
+    const { filters, patchFilters } = usePersistedListFilters(FILTERS_KEY, FILTERS_DEFAULTS);
+    const [policies, setPolicies] = useState<Policy[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const [totalPages, setTotalPages] = useState(1);
+    const [runningId, setRunningId] = useState<number | null>(null);
+
+    const load = async () => {
+        setLoading(true);
+        try {
+            setLoadError(null);
+            const { data } = await axios.get('/api/admin/backup-schedules', {
+                params: {
+                    page: filters.page,
+                    limit: filters.pageSize,
+                    search: filters.searchQuery,
+                },
+            });
+            setPolicies(data?.data?.policies ?? []);
+            setTotalPages(data?.data?.pagination?.total_pages ?? 1);
+        } catch (error) {
+            setLoadError(getApiErrorMessage(error, t, 'adminBackupSchedules.loadFailed'));
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    useEffect(() => {
+        load();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [filters.page, filters.pageSize, filters.searchQuery]);
+
+    const handleDelete = async (policy: Policy) => {
+        if (!confirm(t('adminBackupSchedules.deleteConfirm', { name: policy.name }))) return;
+        try {
+            await axios.delete(`/api/admin/backup-schedules/${policy.id}`);
+            toast.success(t('adminBackupSchedules.deleteSuccess'));
+            load();
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'adminBackupSchedules.deleteFailed'));
+        }
+    };
+
+    const handleRun = async (policy: Policy) => {
+        setRunningId(policy.id);
+        try {
+            const { data } = await axios.post(`/api/admin/backup-schedules/${policy.id}/run`);
+            toast.success(
+                t('adminBackupSchedules.runSuccess', {
+                    ok: String(data?.data?.servers_ok ?? 0),
+                    failed: String(data?.data?.servers_failed ?? 0),
+                }),
+            );
+            load();
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'adminBackupSchedules.runFailed'));
+        } finally {
+            setRunningId(null);
+        }
+    };
+
+    const scopeLabel = (scope: string) => {
+        if (scope === 'node') return t('adminBackupSchedules.scopeNode');
+        if (scope === 'servers') return t('adminBackupSchedules.scopeServers');
+        return t('adminBackupSchedules.scopeAll');
+    };
+
+    return (
+        <div className='space-y-6'>
+            <PageHeader
+                title={t('adminBackupSchedules.title')}
+                description={t('adminBackupSchedules.description')}
+                icon={Archive}
+                actions={
+                    <div className='flex gap-2'>
+                        <Button variant='outline' size='icon' onClick={load} title={t('common.refresh')}>
+                            <RefreshCw className='h-4 w-4' />
+                        </Button>
+                        <Button onClick={() => router.push('/admin/backup-schedules/new')}>
+                            <Plus className='mr-2 h-4 w-4' />
+                            {t('adminBackupSchedules.create')}
+                        </Button>
+                    </div>
+                }
+            />
+
+            <AdminListToolbar
+                searchPlaceholder={t('adminBackupSchedules.searchPlaceholder')}
+                searchValue={filters.searchQuery}
+                onSearchChange={(value) => patchFilters({ searchQuery: value, page: 1 })}
+            />
+
+            {totalPages > 1 && !loading && (
+                <ListPagination
+                    page={filters.page}
+                    totalPages={totalPages}
+                    onPageChange={(nextPage) => patchFilters({ page: nextPage })}
+                />
+            )}
+
+            {loading ? (
+                <TableSkeleton count={5} />
+            ) : loadError && policies.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => void load()} />
+            ) : policies.length === 0 ? (
+                <EmptyState
+                    icon={Archive}
+                    title={t('adminBackupSchedules.emptyTitle')}
+                    description={t('adminBackupSchedules.emptyDescription')}
+                    action={
+                        <Button onClick={() => router.push('/admin/backup-schedules/new')}>
+                            <Plus className='mr-2 h-4 w-4' />
+                            {t('adminBackupSchedules.create')}
+                        </Button>
+                    }
+                />
+            ) : (
+                <ResourceTable>
+                    {policies.map((policy) => {
+                        const badges: ResourceBadge[] = [
+                            {
+                                label: policy.is_processing
+                                    ? t('adminBackupSchedules.running')
+                                    : policy.is_active
+                                      ? t('adminBackupSchedules.active')
+                                      : t('adminBackupSchedules.inactive'),
+                                className: policy.is_processing
+                                    ? 'bg-primary/15 text-primary'
+                                    : policy.is_active
+                                      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                                      : 'bg-muted text-muted-foreground',
+                            },
+                            { label: scopeLabel(policy.scope_type) },
+                            {
+                                label: t('adminBackupSchedules.targetCount', {
+                                    count: String(policy.target_count ?? 0),
+                                }),
+                            },
+                        ];
+                        if (policy.latest_run?.status) {
+                            badges.push({
+                                label: policy.latest_run.status,
+                                className:
+                                    policy.latest_run.status === 'failed'
+                                        ? 'bg-destructive/15 text-destructive'
+                                        : policy.latest_run.status === 'partial'
+                                          ? 'bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                                          : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+                            });
+                        }
+                        return (
+                            <ResourceCard
+                                key={policy.id}
+                                icon={Archive}
+                                title={policy.name}
+                                subtitle={
+                                    policy.last_run_at
+                                        ? t('adminBackupSchedules.lastRun', { time: String(policy.last_run_at) })
+                                        : t('adminBackupSchedules.neverRun')
+                                }
+                                description={
+                                    policy.next_run_at
+                                        ? t('adminBackupSchedules.nextRun', { time: String(policy.next_run_at) })
+                                        : t('adminBackupSchedules.noNextRun')
+                                }
+                                badges={badges}
+                                actions={
+                                    <div className='flex items-center gap-1'>
+                                        <Button
+                                            size='sm'
+                                            variant='ghost'
+                                            disabled={runningId === policy.id || policy.is_processing === 1}
+                                            onClick={() => handleRun(policy)}
+                                            title={t('adminBackupSchedules.runNow')}
+                                        >
+                                            <Play className='h-4 w-4' />
+                                        </Button>
+                                        <Button
+                                            size='sm'
+                                            variant='ghost'
+                                            onClick={() => router.push(`/admin/backup-schedules/${policy.id}/runs`)}
+                                            title={t('adminBackupSchedules.history')}
+                                        >
+                                            <History className='h-4 w-4' />
+                                        </Button>
+                                        <Button
+                                            size='sm'
+                                            variant='ghost'
+                                            onClick={() => router.push(`/admin/backup-schedules/${policy.id}/edit`)}
+                                            title={t('common.edit')}
+                                        >
+                                            <Pencil className='h-4 w-4' />
+                                        </Button>
+                                        <Button
+                                            size='sm'
+                                            variant='ghost'
+                                            onClick={() => handleDelete(policy)}
+                                            title={t('common.delete')}
+                                        >
+                                            <Trash2 className='h-4 w-4' />
+                                        </Button>
+                                    </div>
+                                }
+                            />
+                        );
+                    })}
+                </ResourceTable>
+            )}
+
+            {policies.length > 0 && (
+                <BackupScheduleCalendar onOpen={(id) => router.push(`/admin/backup-schedules/${id}`)} />
+            )}
+
+            <TipGrid>
+                <TipCard title={t('adminBackupSchedules.help.schedules.title')} icon={CalendarClock}>
+                    <p className='text-muted-foreground text-sm leading-relaxed'>
+                        {t('adminBackupSchedules.help.schedules.body')}
+                    </p>
+                </TipCard>
+                <TipCard title={t('adminBackupSchedules.help.retention.title')} icon={Shield}>
+                    <p className='text-muted-foreground text-sm leading-relaxed'>
+                        {t('adminBackupSchedules.help.retention.body')}
+                    </p>
+                </TipCard>
+                <TipCard title={t('adminBackupSchedules.help.tips.title')} icon={HelpCircle}>
+                    <p className='text-muted-foreground text-sm leading-relaxed'>
+                        {t('adminBackupSchedules.help.tips.body')}
+                    </p>
+                </TipCard>
+            </TipGrid>
+        </div>
+    );
+}

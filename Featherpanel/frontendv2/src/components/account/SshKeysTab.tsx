@@ -1,0 +1,407 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+'use client';
+
+import { useState, useEffect, useCallback } from 'react';
+import { useTranslation } from '@/contexts/TranslationContext';
+import { Dialog, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
+import { EmptyState } from '@/components/featherui/EmptyState';
+import { Button } from '@/components/featherui/Button';
+import { Input } from '@/components/featherui/Input';
+import { Textarea } from '@/components/featherui/Textarea';
+import { Label } from '@/components/ui/label';
+import { cn } from '@/lib/utils';
+import { Key, Plus, Trash2, Eye, Pencil, RefreshCw } from 'lucide-react';
+import { toast } from 'sonner';
+import axios from 'axios';
+import { getApiErrorMessage } from '@/lib/api-errors';
+import { Sensitive } from '@/components/common/Sensitive';
+import { formatApiDate } from '@/lib/dateUtils';
+
+interface SshKey {
+    id: number;
+    user_id: number;
+    name: string;
+    public_key?: string;
+    fingerprint?: string;
+    created_at: string;
+    updated_at: string;
+    deleted_at: string | null;
+}
+
+export default function SshKeysTab() {
+    const { t } = useTranslation();
+    const [keys, setKeys] = useState<SshKey[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [isOpen, setIsOpen] = useState(false);
+    const [viewModal, setViewModal] = useState(false);
+    const [editModal, setEditModal] = useState(false);
+    const [deleteModal, setDeleteModal] = useState(false);
+    const [selectedKey, setSelectedKey] = useState<SshKey | null>(null);
+    const [newKeyName, setNewKeyName] = useState('');
+    const [newKeyPublic, setNewKeyPublic] = useState('');
+    const [searchQuery, setSearchQuery] = useState('');
+
+    const fetchKeys = useCallback(async () => {
+        setLoading(true);
+        try {
+            const { data } = await axios.get('/api/user/ssh-keys');
+            if (data.success) {
+                setKeys(data.data.ssh_keys || []);
+            }
+        } catch (error) {
+            console.error('Error fetching SSH keys:', error);
+            toast.error(getApiErrorMessage(error, t, 'account.sshKeys.loadError'));
+        } finally {
+            setLoading(false);
+        }
+    }, [t]);
+
+    useEffect(() => {
+        fetchKeys();
+    }, [fetchKeys]);
+
+    const filteredKeys = keys.filter(
+        (key) =>
+            key.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+            key.fingerprint?.toLowerCase().includes(searchQuery.toLowerCase()),
+    );
+
+    const handleAddKey = async () => {
+        try {
+            const { data } = await axios.post('/api/user/ssh-keys', {
+                name: newKeyName,
+                public_key: newKeyPublic,
+            });
+            if (data.success) {
+                toast.success(t('account.sshKeys.keyAdded'));
+                setIsOpen(false);
+                setNewKeyName('');
+                setNewKeyPublic('');
+                await fetchKeys();
+            }
+        } catch (error) {
+            console.error('Error adding SSH key:', error);
+            toast.error(getApiErrorMessage(error, t, 'account.sshKeys.addFailed'));
+        }
+    };
+
+    const handleEditKey = async () => {
+        if (!selectedKey) return;
+        try {
+            const { data } = await axios.put(`/api/user/ssh-keys/${selectedKey.id}`, {
+                name: newKeyName,
+                public_key: newKeyPublic,
+            });
+            if (data.success) {
+                toast.success(t('account.sshKeys.keyUpdated'));
+                setEditModal(false);
+                setSelectedKey(null);
+                setNewKeyName('');
+                setNewKeyPublic('');
+                await fetchKeys();
+            }
+        } catch (error) {
+            console.error('Error updating SSH key:', error);
+            toast.error(getApiErrorMessage(error, t, 'account.sshKeys.updateFailed'));
+        }
+    };
+
+    const viewKey = async (key: SshKey) => {
+        try {
+            const { data } = await axios.get(`/api/user/ssh-keys/${key.id}`);
+            if (data.success) {
+                setSelectedKey(data.data);
+                setViewModal(true);
+            }
+        } catch (error) {
+            console.error('Error loading SSH key:', error);
+            toast.error(getApiErrorMessage(error, t, 'account.sshKeys.loadSingleError'));
+        }
+    };
+
+    const editKey = async (key: SshKey) => {
+        try {
+            const { data } = await axios.get(`/api/user/ssh-keys/${key.id}`);
+            if (data.success) {
+                setSelectedKey(data.data);
+                setNewKeyName(data.data.name);
+                setNewKeyPublic(data.data.public_key || '');
+                setEditModal(true);
+            }
+        } catch (error) {
+            console.error('Error loading SSH key:', error);
+            toast.error(getApiErrorMessage(error, t, 'account.sshKeys.loadSingleError'));
+        }
+    };
+
+    const deleteKey = async () => {
+        if (!selectedKey) return;
+        try {
+            const endpoint = selectedKey.deleted_at
+                ? `/api/user/ssh-keys/${selectedKey.id}/hard-delete`
+                : `/api/user/ssh-keys/${selectedKey.id}`;
+            const { data } = await axios.delete(endpoint);
+            if (data.success) {
+                toast.success(
+                    selectedKey.deleted_at
+                        ? t('account.sshKeys.keyPermanentlyDeleted')
+                        : t('account.sshKeys.keyDeleted'),
+                );
+                setDeleteModal(false);
+                setSelectedKey(null);
+                await fetchKeys();
+            }
+        } catch (error) {
+            console.error('Error deleting SSH key:', error);
+            toast.error(getApiErrorMessage(error, t, 'account.sshKeys.deleteFailed'));
+        }
+    };
+
+    const restoreKey = async (key: SshKey) => {
+        try {
+            const { data } = await axios.post(`/api/user/ssh-keys/${key.id}/restore`);
+            if (data.success) {
+                toast.success(t('account.sshKeys.keyRestored'));
+                await fetchKeys();
+            }
+        } catch (error) {
+            console.error('Error restoring SSH key:', error);
+            toast.error(getApiErrorMessage(error, t, 'account.sshKeys.loadSingleError'));
+        }
+    };
+
+    if (loading) {
+        return (
+            <div className='flex items-center justify-center py-12'>
+                <div className='flex items-center gap-3'>
+                    <div className='border-primary h-6 w-6 animate-spin rounded-full border-2 border-t-transparent'></div>
+                    <span className='text-muted-foreground'>{t('account.sshKeys.loading')}</span>
+                </div>
+            </div>
+        );
+    }
+
+    return (
+        <div className='space-y-5'>
+            <div className='border-border flex flex-col gap-3 border-b pb-4 sm:flex-row sm:items-center sm:justify-between'>
+                <div className='min-w-0 flex-1'>
+                    <h3 className='text-foreground text-base font-semibold'>{t('account.sshKeys.title')}</h3>
+                    <p className='text-muted-foreground mt-1 text-sm'>{t('account.sshKeys.description')}</p>
+                </div>
+                <div className='flex flex-wrap gap-2 sm:ml-3 sm:shrink-0 sm:justify-end'>
+                    <Button onClick={fetchKeys} variant='outline' size='sm'>
+                        <RefreshCw className='mr-2 h-4 w-4' />
+                        {t('account.sshKeys.refresh')}
+                    </Button>
+                    <Button onClick={() => setIsOpen(true)} size='sm'>
+                        <Plus className='mr-2 h-4 w-4' />
+                        {t('account.sshKeys.addKey')}
+                    </Button>
+                </div>
+            </div>
+
+            <div className='flex flex-col gap-3 sm:flex-row sm:items-center'>
+                <Input
+                    type='text'
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={t('account.sshKeys.searchPlaceholder')}
+                    aria-label={t('account.sshKeys.searchPlaceholder')}
+                    className='min-w-0 flex-1'
+                />
+                <span className='text-muted-foreground shrink-0 px-1 text-sm'>
+                    {t('account.sshKeys.totalKeys', { count: String(filteredKeys.length) })}
+                </span>
+            </div>
+
+            {filteredKeys.length === 0 ? (
+                <EmptyState
+                    icon={Key}
+                    title={t('account.sshKeys.noKeys')}
+                    description={t('account.sshKeys.createFirst')}
+                    action={
+                        <Button onClick={() => setIsOpen(true)} variant='outline' size='sm'>
+                            {t('account.sshKeys.addKey')}
+                        </Button>
+                    }
+                />
+            ) : (
+                <div className='space-y-3'>
+                    {filteredKeys.map((key) => (
+                        <div key={key.id} className='fp-surface-inset rounded-lg border p-4'>
+                            <div className='mb-3 flex items-start justify-between'>
+                                <div className='flex-1'>
+                                    <h4 className='text-foreground text-sm font-semibold'>{key.name}</h4>
+                                    <p className='text-muted-foreground mt-1 truncate font-mono text-xs'>
+                                        {key.fingerprint || t('common.unknown')}
+                                    </p>
+                                    <p className='text-muted-foreground mt-2 text-xs'>
+                                        {t('account.sshKeys.createdAt')}: {formatApiDate(key.created_at)}
+                                    </p>
+                                </div>
+                                <div
+                                    className={cn(
+                                        'rounded px-2 py-1 text-xs font-medium',
+                                        key.deleted_at
+                                            ? 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-emerald-200'
+                                            : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200',
+                                    )}
+                                >
+                                    {key.deleted_at
+                                        ? t('account.sshKeys.statuses.deleted')
+                                        : t('account.sshKeys.statuses.active')}
+                                </div>
+                            </div>
+                            <div className='flex gap-2'>
+                                <Button variant='outline' size='sm' onClick={() => viewKey(key)}>
+                                    <Eye className='mr-1 h-4 w-4' />
+                                    {t('account.sshKeys.viewDetails')}
+                                </Button>
+                                <Button variant='outline' size='sm' onClick={() => editKey(key)}>
+                                    <Pencil className='mr-1 h-4 w-4' />
+                                    {t('account.sshKeys.edit')}
+                                </Button>
+                                {key.deleted_at ? (
+                                    <Button variant='outline' size='sm' onClick={() => restoreKey(key)}>
+                                        {t('account.sshKeys.restore')}
+                                    </Button>
+                                ) : null}
+                                <Button
+                                    variant='destructive'
+                                    size='sm'
+                                    onClick={() => {
+                                        setSelectedKey(key);
+                                        setDeleteModal(true);
+                                    }}
+                                >
+                                    <Trash2 className='mr-1 h-4 w-4' />
+                                    {key.deleted_at
+                                        ? t('account.sshKeys.permanentlyDelete')
+                                        : t('account.sshKeys.delete')}
+                                </Button>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            )}
+
+            <Dialog
+                open={isOpen || editModal}
+                onClose={() => {
+                    setIsOpen(false);
+                    setEditModal(false);
+                    setNewKeyName('');
+                    setNewKeyPublic('');
+                }}
+                className='max-w-2xl'
+            >
+                <DialogHeader>
+                    <DialogTitle>{editModal ? t('account.sshKeys.editKey') : t('account.sshKeys.addKey')}</DialogTitle>
+                    <DialogDescription>{t('account.sshKeys.modalDescription')}</DialogDescription>
+                </DialogHeader>
+
+                <div className='space-y-4'>
+                    <div>
+                        <Label htmlFor='ssh-keys-modal-name' className='text-foreground'>
+                            {t('account.sshKeys.keyName')}
+                        </Label>
+                        <Input
+                            id='ssh-keys-modal-name'
+                            value={newKeyName}
+                            onChange={(e) => setNewKeyName(e.target.value)}
+                            placeholder={t('account.sshKeys.keyNamePlaceholder')}
+                            className='mt-2'
+                        />
+                    </div>
+
+                    <div>
+                        <Label htmlFor='ssh-keys-modal-public-key' className='text-foreground'>
+                            {t('account.sshKeys.publicKey')}
+                        </Label>
+                        <Textarea
+                            id='ssh-keys-modal-public-key'
+                            value={newKeyPublic}
+                            onChange={(e) => setNewKeyPublic(e.target.value)}
+                            placeholder={t('account.sshKeys.publicKeyHint')}
+                            rows={8}
+                            className='mt-2 font-mono text-sm font-normal'
+                        />
+                    </div>
+                </div>
+
+                <DialogFooter>
+                    <Button onClick={editModal ? handleEditKey : handleAddKey} className='flex-1'>
+                        {editModal ? t('account.sshKeys.updateKey') : t('account.sshKeys.addKey')}
+                    </Button>
+                    <Button
+                        onClick={() => {
+                            setIsOpen(false);
+                            setEditModal(false);
+                            setNewKeyName('');
+                            setNewKeyPublic('');
+                        }}
+                        variant='outline'
+                        className='flex-1'
+                    >
+                        {t('common.cancel')}
+                    </Button>
+                </DialogFooter>
+            </Dialog>
+
+            <Dialog open={viewModal} onClose={() => setViewModal(false)} className='max-w-2xl'>
+                <DialogHeader>
+                    <DialogTitle>{selectedKey?.name}</DialogTitle>
+                </DialogHeader>
+                {selectedKey && (
+                    <div className='space-y-4'>
+                        <div>
+                            <span className='text-muted-foreground text-sm font-medium'>
+                                {t('account.sshKeys.fingerprint')}:
+                            </span>
+                            <p className='mt-1 font-mono text-sm break-all'>{selectedKey.fingerprint}</p>
+                        </div>
+                        <div>
+                            <span className='text-muted-foreground text-sm font-medium'>
+                                {t('account.sshKeys.publicKey')}:
+                            </span>
+                            <div className='bg-muted custom-scrollbar mt-2 max-h-64 overflow-auto rounded-md p-3'>
+                                <pre className='font-mono text-xs break-all whitespace-pre-wrap'>
+                                    <Sensitive>{selectedKey.public_key}</Sensitive>
+                                </pre>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </Dialog>
+
+            <Dialog open={deleteModal} onClose={() => setDeleteModal(false)}>
+                <DialogHeader>
+                    <DialogTitle>{t('account.sshKeys.confirmDelete')}</DialogTitle>
+                    <DialogDescription>{t('account.sshKeys.deleteWarning')}</DialogDescription>
+                </DialogHeader>
+                <DialogFooter>
+                    <Button onClick={deleteKey} variant='destructive' className='flex-1'>
+                        {t('account.sshKeys.confirmDelete')}
+                    </Button>
+                    <Button onClick={() => setDeleteModal(false)} variant='outline' className='flex-1'>
+                        {t('common.cancel')}
+                    </Button>
+                </DialogFooter>
+            </Dialog>
+        </div>
+    );
+}

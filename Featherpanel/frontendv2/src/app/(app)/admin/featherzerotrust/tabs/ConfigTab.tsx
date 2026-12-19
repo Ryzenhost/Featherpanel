@@ -1,0 +1,707 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+'use client';
+
+import React, { useState, useEffect } from 'react';
+import { useTranslation } from '@/contexts/TranslationContext';
+import { Button } from '@/components/featherui/Button';
+import { Input } from '@/components/featherui/Input';
+import { Textarea } from '@/components/featherui/Textarea';
+import { PageCard } from '@/components/featherui/PageCard';
+import { ErrorState } from '@/components/featherui/ErrorState';
+import { Switch } from '@/components/ui/switch';
+import { Label } from '@/components/ui/label';
+import { Settings, RefreshCw, Save, Bell, Shield, Ban, Activity, Gauge } from 'lucide-react';
+import axios from 'axios';
+import { toast } from 'sonner';
+import { getApiErrorMessage } from '@/lib/api-errors';
+
+interface ZeroTrustConfig {
+    enabled?: boolean;
+    scan_interval?: number;
+    max_file_size?: number;
+    max_depth?: number;
+    auto_suspend?: boolean;
+    webhook_enabled?: boolean;
+    webhook_url?: string;
+    malwarebazaar_enabled?: boolean;
+    malwarebazaar_api_key?: string;
+    malwarebazaar_selector?: string;
+    malwarebazaar_import_limit?: number;
+    malwarebazaar_confirm_imported?: boolean;
+    malwarebazaar_require_signature?: boolean;
+    malwarebazaar_default_detection_type?: string;
+    malwarebazaar_max_age_hours?: number;
+    malwarebazaar_allowed_file_types?: string[];
+    malwarebazaar_blocked_tags?: string[];
+    ignored_extensions?: string[];
+    ignored_files?: string[];
+    ignored_paths?: string[];
+    suspicious_extensions?: string[];
+    suspicious_names?: string[];
+    suspicious_patterns?: string[];
+    malicious_processes?: string[];
+    whatsapp_indicators?: string[];
+    miner_indicators?: string[];
+    suspicious_words?: string[];
+    suspicious_content?: string[];
+    high_cpu_threshold?: number;
+    high_network_usage?: number;
+    small_volume_size?: number;
+    max_jar_size?: number;
+}
+
+const ConfigTab = () => {
+    const { t } = useTranslation();
+    const [loading, setLoading] = useState(true);
+    const [saving, setSaving] = useState(false);
+    const [config, setConfig] = useState<ZeroTrustConfig>({});
+    const [configLoaded, setConfigLoaded] = useState(false);
+    const [loadError, setLoadError] = useState<string | null>(null);
+
+    const [ignoredExtensionsText, setIgnoredExtensionsText] = useState('');
+    const [ignoredFilesText, setIgnoredFilesText] = useState('');
+    const [ignoredPathsText, setIgnoredPathsText] = useState('');
+    const [suspiciousExtensionsText, setSuspiciousExtensionsText] = useState('');
+    const [suspiciousNamesText, setSuspiciousNamesText] = useState('');
+    const [suspiciousPatternsText, setSuspiciousPatternsText] = useState('');
+    const [maliciousProcessesText, setMaliciousProcessesText] = useState('');
+    const [whatsappIndicatorsText, setWhatsappIndicatorsText] = useState('');
+    const [minerIndicatorsText, setMinerIndicatorsText] = useState('');
+    const [suspiciousWordsText, setSuspiciousWordsText] = useState('');
+    const [suspiciousContentText, setSuspiciousContentText] = useState('');
+    const [malwareBazaarAllowedTypesText, setMalwareBazaarAllowedTypesText] = useState('');
+    const [malwareBazaarBlockedTagsText, setMalwareBazaarBlockedTagsText] = useState('');
+
+    const fetchConfig = async () => {
+        setLoading(true);
+        try {
+            const { data } = await axios.get('/api/admin/featherzerotrust/config');
+            const fetchedConfig = data.data || {};
+            setConfig(fetchedConfig);
+            setConfigLoaded(true);
+            setLoadError(null);
+
+            setIgnoredExtensionsText(fetchedConfig.ignored_extensions?.join(', '));
+            setIgnoredFilesText(fetchedConfig.ignored_files?.join(', '));
+            setIgnoredPathsText(fetchedConfig.ignored_paths?.join(', '));
+            setSuspiciousExtensionsText(fetchedConfig.suspicious_extensions?.join(', '));
+            setSuspiciousNamesText(fetchedConfig.suspicious_names?.join(', '));
+            setSuspiciousPatternsText(fetchedConfig.suspicious_patterns?.join('\n'));
+            setMaliciousProcessesText(fetchedConfig.malicious_processes?.join(', '));
+            setWhatsappIndicatorsText(fetchedConfig.whatsapp_indicators?.join(', '));
+            setMinerIndicatorsText(fetchedConfig.miner_indicators?.join(', '));
+            setSuspiciousWordsText(fetchedConfig.suspicious_words?.join(', '));
+            setSuspiciousContentText(fetchedConfig.suspicious_content?.join(', '));
+            setMalwareBazaarAllowedTypesText(fetchedConfig.malwarebazaar_allowed_file_types?.join(', '));
+            setMalwareBazaarBlockedTagsText(fetchedConfig.malwarebazaar_blocked_tags?.join(', '));
+        } catch (error: unknown) {
+            const err = error as { response?: { data?: { message?: string } } };
+            const message = getApiErrorMessage(err, t, 'admin.featherzerotrust.config.messages.loadFailed');
+            setLoadError(message);
+            toast.error(message);
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const saveConfig = async () => {
+        setSaving(true);
+        try {
+            const updatedConfig: ZeroTrustConfig = {
+                ...config,
+                ignored_extensions: ignoredExtensionsText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                ignored_files: ignoredFilesText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                ignored_paths: ignoredPathsText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                suspicious_extensions: suspiciousExtensionsText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                suspicious_names: suspiciousNamesText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                suspicious_patterns: suspiciousPatternsText
+                    .split('\n')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                malicious_processes: maliciousProcessesText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                whatsapp_indicators: whatsappIndicatorsText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                miner_indicators: minerIndicatorsText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                suspicious_words: suspiciousWordsText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                suspicious_content: suspiciousContentText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                malwarebazaar_allowed_file_types: malwareBazaarAllowedTypesText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                malwarebazaar_blocked_tags: malwareBazaarBlockedTagsText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+            };
+
+            await axios.put('/api/admin/featherzerotrust/config', updatedConfig);
+            toast.success(t('admin.featherzerotrust.config.messages.saved'));
+            fetchConfig();
+        } catch (error: unknown) {
+            const err = error as { response?: { data?: { message?: string } } };
+            toast.error(getApiErrorMessage(err, t, 'admin.featherzerotrust.config.messages.saveFailed'));
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    const resetConfig = async () => {
+        if (!confirm(t('admin.featherzerotrust.config.messages.resetConfirm'))) return;
+        setSaving(true);
+        try {
+            await axios.put('/api/admin/featherzerotrust/config', {});
+            toast.success(t('admin.featherzerotrust.config.messages.reset'));
+            fetchConfig();
+        } catch (error: unknown) {
+            const err = error as { response?: { data?: { message?: string } } };
+            toast.error(getApiErrorMessage(err, t, 'admin.featherzerotrust.config.messages.resetFailed'));
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    useEffect(() => {
+        void fetchConfig();
+
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    if (loading) {
+        return (
+            <div className='flex items-center justify-center py-12'>
+                <div className='flex items-center gap-3'>
+                    <RefreshCw className='text-primary h-6 w-6 animate-spin' />
+                    <span className='text-muted-foreground'>{t('admin.featherzerotrust.config.loading')}</span>
+                </div>
+            </div>
+        );
+    }
+
+    // Without the stored config the form would show blanks that Save would write over the real settings.
+    if (!configLoaded) {
+        return <ErrorState message={loadError ?? ''} onRetry={() => void fetchConfig()} />;
+    }
+
+    const actions = (
+        <div className='flex flex-wrap gap-2'>
+            <Button variant='outline' size='sm' onClick={() => void resetConfig()} disabled={saving}>
+                {t('admin.featherzerotrust.config.resetDefaults')}
+            </Button>
+            <Button size='sm' onClick={() => void saveConfig()} disabled={saving}>
+                {saving ? <RefreshCw className='mr-2 h-4 w-4 animate-spin' /> : <Save className='mr-2 h-4 w-4' />}
+                {t('admin.featherzerotrust.config.saveChanges')}
+            </Button>
+        </div>
+    );
+
+    return (
+        <div className='space-y-6'>
+            <div className='flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between'>
+                <div>
+                    <h2 className='text-base font-semibold'>{t('admin.featherzerotrust.config.title')}</h2>
+                    <p className='text-muted-foreground mt-1 text-sm'>
+                        {t('admin.featherzerotrust.config.description')}
+                    </p>
+                </div>
+                {actions}
+            </div>
+
+            <PageCard title={t('admin.featherzerotrust.config.basicSettings')} icon={Settings}>
+                <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
+                    <div className='fp-surface-solid flex items-center justify-between gap-3 rounded-lg border p-4'>
+                        <div className='min-w-0 space-y-0.5'>
+                            <Label className='text-sm font-medium'>
+                                {t('admin.featherzerotrust.config.systemEnabled')}
+                            </Label>
+                            <p className='text-muted-foreground text-xs'>
+                                {t('admin.featherzerotrust.config.systemEnabledDesc')}
+                            </p>
+                        </div>
+                        <Switch
+                            checked={config.enabled}
+                            onCheckedChange={(val) => setConfig({ ...config, enabled: val })}
+                        />
+                    </div>
+
+                    <div className='fp-surface-solid flex items-center justify-between gap-3 rounded-lg border p-4'>
+                        <div className='min-w-0 space-y-0.5'>
+                            <Label className='text-sm font-medium'>
+                                {t('admin.featherzerotrust.config.autoSuspend')}
+                            </Label>
+                            <p className='text-muted-foreground text-xs'>
+                                {t('admin.featherzerotrust.config.autoSuspendDesc')}
+                            </p>
+                        </div>
+                        <Switch
+                            checked={config.auto_suspend}
+                            onCheckedChange={(val) => setConfig({ ...config, auto_suspend: val })}
+                        />
+                    </div>
+
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.scanInterval')}</Label>
+                        <Input
+                            type='number'
+                            variant='surface'
+
+                            value={config.scan_interval || ''}
+                            onChange={(e) => setConfig({ ...config, scan_interval: parseInt(e.target.value) || 0 })}
+                            placeholder='15'
+                        />
+                        <p className='text-muted-foreground text-xs'>
+                            {t('admin.featherzerotrust.config.scanIntervalDesc')}
+                        </p>
+                    </div>
+
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.maxDepth')}</Label>
+                        <Input
+                            type='number'
+                            variant='surface'
+
+                            value={config.max_depth || ''}
+                            onChange={(e) => setConfig({ ...config, max_depth: parseInt(e.target.value) || 0 })}
+                            placeholder='10'
+                        />
+                        <p className='text-muted-foreground text-xs'>
+                            {t('admin.featherzerotrust.config.maxDepthDesc')}
+                        </p>
+                    </div>
+
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.maxFileSize')}</Label>
+                        <Input
+                            type='number'
+                            variant='surface'
+
+                            value={config.max_file_size || ''}
+                            onChange={(e) => setConfig({ ...config, max_file_size: parseInt(e.target.value) || 0 })}
+                            placeholder='0 for unlimited'
+                        />
+                        <p className='text-muted-foreground text-xs'>
+                            {t('admin.featherzerotrust.config.maxFileSizeDesc')}
+                        </p>
+                    </div>
+
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.maxJarSize')}</Label>
+                        <Input
+                            type='number'
+                            variant='surface'
+
+                            value={config.max_jar_size || ''}
+                            onChange={(e) => setConfig({ ...config, max_jar_size: parseInt(e.target.value) || 0 })}
+                            placeholder={t('ui.admin.featherzerotrust.tabs.configTab.smallJARsAreSuspicious')}
+                        />
+                        <p className='text-muted-foreground text-xs'>
+                            {t('admin.featherzerotrust.config.maxJarSizeDesc')}
+                        </p>
+                    </div>
+                </div>
+            </PageCard>
+
+            <PageCard title={t('admin.featherzerotrust.config.notifications')} icon={Bell}>
+                <div className='space-y-4'>
+                    <div className='fp-surface-solid flex items-center justify-between gap-3 rounded-lg border p-4'>
+                        <div className='min-w-0 space-y-0.5'>
+                            <Label className='text-sm font-medium'>
+                                {t('admin.featherzerotrust.config.discordWebhook')}
+                            </Label>
+                            <p className='text-muted-foreground text-xs'>
+                                {t('admin.featherzerotrust.config.discordWebhookDesc')}
+                            </p>
+                        </div>
+                        <Switch
+                            checked={config.webhook_enabled}
+                            onCheckedChange={(val) => setConfig({ ...config, webhook_enabled: val })}
+                        />
+                    </div>
+                    {config.webhook_enabled && (
+                        <div className='space-y-2'>
+                            <Label>{t('admin.featherzerotrust.config.webhookUrl')}</Label>
+                            <Input
+                                variant='surface'
+
+                                value={config.webhook_url || ''}
+                                onChange={(e) => setConfig({ ...config, webhook_url: e.target.value })}
+                                placeholder='https://discord.com/api/webhooks/...'
+                            />
+                        </div>
+                    )}
+                </div>
+            </PageCard>
+
+            <PageCard title={t('admin.featherzerotrust.config.malwarebazaar.title')} icon={Shield}>
+                <div className='space-y-4'>
+                    <div className='fp-surface-solid flex items-center justify-between gap-3 rounded-lg border p-4'>
+                        <div className='min-w-0 space-y-0.5'>
+                            <Label className='text-sm font-medium'>
+                                {t('admin.featherzerotrust.config.malwarebazaar.enable')}
+                            </Label>
+                            <p className='text-muted-foreground text-xs'>
+                                {t('admin.featherzerotrust.config.malwarebazaar.enableDesc')}
+                            </p>
+                        </div>
+                        <Switch
+                            checked={config.malwarebazaar_enabled}
+                            onCheckedChange={(val) => setConfig({ ...config, malwarebazaar_enabled: val })}
+                        />
+                    </div>
+
+                    {config.malwarebazaar_enabled && (
+                        <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
+                            <div className='space-y-2 md:col-span-2'>
+                                <Label>{t('admin.featherzerotrust.config.malwarebazaar.apiKey')}</Label>
+                                <Input
+                                    type='password'
+                                    data-fp-sensitive=''
+                                    variant='surface'
+
+                                    value={config.malwarebazaar_api_key || ''}
+                                    onChange={(e) => setConfig({ ...config, malwarebazaar_api_key: e.target.value })}
+                                    placeholder={t('admin.featherzerotrust.config.malwarebazaar.apiKeyPlaceholder')}
+                                />
+                                <p className='text-muted-foreground text-xs'>
+                                    {t('admin.featherzerotrust.config.malwarebazaar.apiKeyDesc')}
+                                </p>
+                            </div>
+
+                            <div className='space-y-2'>
+                                <Label>{t('admin.featherzerotrust.config.malwarebazaar.selector')}</Label>
+                                <select
+                                    className='fp-field w-full'
+                                    value={config.malwarebazaar_selector || '100'}
+                                    onChange={(e) =>
+                                        setConfig({
+                                            ...config,
+                                            malwarebazaar_selector: e.target.value || '100',
+                                        })
+                                    }
+                                >
+                                    <option value='100'>
+                                        {t('admin.featherzerotrust.config.malwarebazaar.selectorOptions.latest100')}
+                                    </option>
+                                    <option value='time'>
+                                        {t('admin.featherzerotrust.config.malwarebazaar.selectorOptions.lastHour')}
+                                    </option>
+                                </select>
+                                <p className='text-muted-foreground text-xs'>
+                                    {t('admin.featherzerotrust.config.malwarebazaar.selectorDesc')}
+                                </p>
+                            </div>
+
+                            <div className='space-y-2'>
+                                <Label>{t('admin.featherzerotrust.config.malwarebazaar.importLimit')}</Label>
+                                <Input
+                                    type='number'
+                                    min={1}
+                                    max={1000}
+                                    value={config.malwarebazaar_import_limit || 100}
+                                    onChange={(e) =>
+                                        setConfig({
+                                            ...config,
+                                            malwarebazaar_import_limit: Math.min(
+                                                1000,
+                                                Math.max(1, parseInt(e.target.value) || 100),
+                                            ),
+                                        })
+                                    }
+                                    placeholder={t(
+                                        'admin.featherzerotrust.config.malwarebazaar.importLimitPlaceholder',
+                                    )}
+                                />
+                                <p className='text-muted-foreground text-xs'>
+                                    {t('admin.featherzerotrust.config.malwarebazaar.importLimitDesc')}
+                                </p>
+                            </div>
+
+                            <div className='space-y-2'>
+                                <Label>{t('admin.featherzerotrust.config.malwarebazaar.defaultDetectionType')}</Label>
+                                <Input
+                                    value={config.malwarebazaar_default_detection_type || 'malware'}
+                                    onChange={(e) =>
+                                        setConfig({
+                                            ...config,
+                                            malwarebazaar_default_detection_type: e.target.value || 'malware',
+                                        })
+                                    }
+                                    placeholder={t(
+                                        'admin.featherzerotrust.config.malwarebazaar.defaultDetectionTypePlaceholder',
+                                    )}
+                                />
+                                <p className='text-muted-foreground text-xs'>
+                                    {t('admin.featherzerotrust.config.malwarebazaar.defaultDetectionTypeDesc')}
+                                </p>
+                            </div>
+
+                            <div className='space-y-2'>
+                                <Label>{t('admin.featherzerotrust.config.malwarebazaar.maxAgeHours')}</Label>
+                                <Input
+                                    type='number'
+                                    min={0}
+                                    value={config.malwarebazaar_max_age_hours || 0}
+                                    onChange={(e) =>
+                                        setConfig({
+                                            ...config,
+                                            malwarebazaar_max_age_hours: Math.max(0, parseInt(e.target.value) || 0),
+                                        })
+                                    }
+                                    placeholder={t(
+                                        'admin.featherzerotrust.config.malwarebazaar.maxAgeHoursPlaceholder',
+                                    )}
+                                />
+                                <p className='text-muted-foreground text-xs'>
+                                    {t('admin.featherzerotrust.config.malwarebazaar.maxAgeHoursDesc')}
+                                </p>
+                            </div>
+
+                            <div className='space-y-2 md:col-span-2'>
+                                <Label>{t('admin.featherzerotrust.config.malwarebazaar.allowedFileTypes')}</Label>
+                                <Textarea
+                                    value={malwareBazaarAllowedTypesText}
+                                    onChange={(e) => setMalwareBazaarAllowedTypesText(e.target.value)}
+                                    placeholder={t(
+                                        'admin.featherzerotrust.config.malwarebazaar.allowedFileTypesPlaceholder',
+                                    )}
+                                    className='min-h-[80px] font-mono text-xs'
+                                />
+                                <p className='text-muted-foreground text-xs'>
+                                    {t('admin.featherzerotrust.config.malwarebazaar.allowedFileTypesDesc')}
+                                </p>
+                            </div>
+
+                            <div className='space-y-2 md:col-span-2'>
+                                <Label>{t('admin.featherzerotrust.config.malwarebazaar.blockedTags')}</Label>
+                                <Textarea
+                                    value={malwareBazaarBlockedTagsText}
+                                    onChange={(e) => setMalwareBazaarBlockedTagsText(e.target.value)}
+                                    placeholder={t(
+                                        'admin.featherzerotrust.config.malwarebazaar.blockedTagsPlaceholder',
+                                    )}
+                                    className='min-h-[80px] font-mono text-xs'
+                                />
+                                <p className='text-muted-foreground text-xs'>
+                                    {t('admin.featherzerotrust.config.malwarebazaar.blockedTagsDesc')}
+                                </p>
+                            </div>
+                        </div>
+                    )}
+                    {config.malwarebazaar_enabled && (
+                        <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
+                            <div className='fp-surface-solid flex items-center justify-between gap-3 rounded-lg border p-4'>
+                                <div className='min-w-0 space-y-0.5'>
+                                    <Label className='text-sm font-medium'>
+                                        {t('admin.featherzerotrust.config.malwarebazaar.autoConfirm')}
+                                    </Label>
+                                    <p className='text-muted-foreground text-xs'>
+                                        {t('admin.featherzerotrust.config.malwarebazaar.autoConfirmDesc')}
+                                    </p>
+                                </div>
+                                <Switch
+                                    checked={config.malwarebazaar_confirm_imported ?? true}
+                                    onCheckedChange={(val) =>
+                                        setConfig({ ...config, malwarebazaar_confirm_imported: val })
+                                    }
+                                />
+                            </div>
+
+                            <div className='fp-surface-solid flex items-center justify-between gap-3 rounded-lg border p-4'>
+                                <div className='min-w-0 space-y-0.5'>
+                                    <Label className='text-sm font-medium'>
+                                        {t('admin.featherzerotrust.config.malwarebazaar.requireSignature')}
+                                    </Label>
+                                    <p className='text-muted-foreground text-xs'>
+                                        {t('admin.featherzerotrust.config.malwarebazaar.requireSignatureDesc')}
+                                    </p>
+                                </div>
+                                <Switch
+                                    checked={config.malwarebazaar_require_signature ?? false}
+                                    onCheckedChange={(val) =>
+                                        setConfig({ ...config, malwarebazaar_require_signature: val })
+                                    }
+                                />
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </PageCard>
+
+            <PageCard title={t('admin.featherzerotrust.config.exclusionRules')} icon={Ban}>
+                <div className='grid grid-cols-1 gap-4'>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.ignoredExtensions')}</Label>
+                        <Textarea
+                            value={ignoredExtensionsText}
+                            onChange={(e) => setIgnoredExtensionsText(e.target.value)}
+                            placeholder='.jar, .log, .txt'
+                            className='min-h-[80px] font-mono text-xs'
+                        />
+                        <p className='text-muted-foreground text-xs'>
+                            {t('admin.featherzerotrust.config.ignoredExtensionsDesc')}
+                        </p>
+                    </div>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.ignoredFiles')}</Label>
+                        <Textarea
+                            value={ignoredFilesText}
+                            onChange={(e) => setIgnoredFilesText(e.target.value)}
+                            placeholder='server.jar.old, latest.log'
+                            className='min-h-[80px] font-mono text-xs'
+                        />
+                    </div>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.ignoredPaths')}</Label>
+                        <Textarea
+                            value={ignoredPathsText}
+                            onChange={(e) => setIgnoredPathsText(e.target.value)}
+                            placeholder='logs/, cache/, world/playerdata/'
+                            className='min-h-[80px] font-mono text-xs'
+                        />
+                    </div>
+                </div>
+            </PageCard>
+
+            <PageCard title={t('admin.featherzerotrust.config.threatIndicators')} icon={Activity}>
+                <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.suspiciousPatterns')}</Label>
+                        <Textarea
+                            value={suspiciousPatternsText}
+                            onChange={(e) => setSuspiciousPatternsText(e.target.value)}
+                            placeholder={'stratum+tcp://\npool.\nminingpool'}
+                            className='min-h-[120px] font-mono text-xs'
+                        />
+                        <p className='text-muted-foreground text-xs'>
+                            {t('admin.featherzerotrust.config.suspiciousPatternsDesc')}
+                        </p>
+                    </div>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.maliciousProcesses')}</Label>
+                        <Textarea
+                            value={maliciousProcessesText}
+                            onChange={(e) => setMaliciousProcessesText(e.target.value)}
+                            placeholder='xmrig, earnfm, mcstorm.jar'
+                            className='min-h-[120px] font-mono text-xs'
+                        />
+                    </div>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.minerIndicators')}</Label>
+                        <Textarea
+                            value={minerIndicatorsText}
+                            onChange={(e) => setMinerIndicatorsText(e.target.value)}
+                            placeholder='xmrig, ethminer, stratum+tcp'
+                            className='min-h-[100px] font-mono text-xs'
+                        />
+                    </div>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.whatsappIndicators')}</Label>
+                        <Textarea
+                            value={whatsappIndicatorsText}
+                            onChange={(e) => setWhatsappIndicatorsText(e.target.value)}
+                            placeholder='whatsapp-web.js, baileys, wa-automate'
+                            className='min-h-[100px] font-mono text-xs'
+                        />
+                    </div>
+                </div>
+            </PageCard>
+
+            <PageCard title={t('admin.featherzerotrust.config.monitoringThresholds')} icon={Gauge}>
+                <div className='grid grid-cols-1 gap-4 md:grid-cols-3'>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.highCpuThreshold')}</Label>
+                        <Input
+                            type='number'
+                            step='0.01'
+                            variant='surface'
+
+                            value={config.high_cpu_threshold || ''}
+                            onChange={(e) =>
+                                setConfig({ ...config, high_cpu_threshold: parseFloat(e.target.value) || 0 })
+                            }
+                        />
+                    </div>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.highNetwork')}</Label>
+                        <Input
+                            type='number'
+                            variant='surface'
+
+                            value={config.high_network_usage || ''}
+                            onChange={(e) =>
+                                setConfig({ ...config, high_network_usage: parseInt(e.target.value) || 0 })
+                            }
+                        />
+                    </div>
+                    <div className='space-y-2'>
+                        <Label>{t('admin.featherzerotrust.config.smallVolumeSize')}</Label>
+                        <Input
+                            type='number'
+                            step='0.1'
+                            variant='surface'
+
+                            value={config.small_volume_size || ''}
+                            onChange={(e) =>
+                                setConfig({ ...config, small_volume_size: parseFloat(e.target.value) || 0 })
+                            }
+                        />
+                    </div>
+                </div>
+            </PageCard>
+
+            <div className='flex flex-wrap gap-2'>
+                <Button onClick={() => void saveConfig()} disabled={saving}>
+                    {saving ? <RefreshCw className='mr-2 h-4 w-4 animate-spin' /> : <Save className='mr-2 h-4 w-4' />}
+                    {t('admin.featherzerotrust.config.saveChanges')}
+                </Button>
+                <Button variant='outline' onClick={() => void fetchConfig()} disabled={saving}>
+                    {t('admin.featherzerotrust.config.discardChanges')}
+                </Button>
+            </div>
+        </div>
+    );
+};
+
+export default ConfigTab;

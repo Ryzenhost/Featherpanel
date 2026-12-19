@@ -1,0 +1,193 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+'use client';
+
+import { useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { Button } from '@/components/featherui/Button';
+import { Input } from '@/components/featherui/Input';
+import { Dialog, DialogHeader, DialogTitleCustom, DialogDescription, DialogFooter } from '@/components/ui/dialog';
+import { CheckCircle, Mail, ArrowRight } from 'lucide-react';
+import { useTranslation } from '@/contexts/TranslationContext';
+import { useSettings } from '@/contexts/SettingsContext';
+import { Captcha } from '@/components/Captcha';
+import { authApi } from '@/lib/api/auth';
+import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
+import { isCaptchaConfigured, obtainCaptchaResponseToken } from '@/lib/captchaGate';
+import { usePluginWidgets } from '@/hooks/usePluginWidgets';
+import { WidgetRenderer } from '@/components/server/WidgetRenderer';
+import { useEffect } from 'react';
+import { AuthAlert, AuthFooterPrompt, AuthPage, AuthPageHeader, AuthPanel } from '@/components/auth/AuthUi';
+
+export default function ForgotPasswordForm() {
+    const router = useRouter();
+    const { t } = useTranslation();
+    const { settings } = useSettings();
+    const { getWidgets, fetchWidgets } = usePluginWidgets('auth-forgot-password');
+
+    useEffect(() => {
+        fetchWidgets();
+    }, [fetchWidgets]);
+
+    const [form, setForm] = useState({
+        email: '',
+        turnstile_token: '',
+    });
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState('');
+    const [showSuccessDialog, setShowSuccessDialog] = useState(false);
+    const [turnstileKey, setTurnstileKey] = useState(0);
+
+    const showCaptcha = isCaptchaConfigured(settings);
+
+    const handleSubmit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        setError('');
+
+        if (!form.email) {
+            setError(t('validation.fill_all_fields'));
+            return;
+        }
+
+        if (form.email.length < 3 || form.email.length > 255) {
+            setError(t('validation.email_length', { min: '3', max: '255' }));
+            return;
+        }
+
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) {
+            setError(t('validation.email'));
+            return;
+        }
+
+        let captchaToken = '';
+        if (showCaptcha) {
+            captchaToken = await obtainCaptchaResponseToken(settings ?? null, form.turnstile_token);
+            if (!captchaToken) {
+                setError(t('validation.captcha_required'));
+                return;
+            }
+        }
+
+        setLoading(true);
+
+        try {
+            const response = await authApi.forgotPassword(form.email, captchaToken);
+
+            if (response.success) {
+                setShowSuccessDialog(true);
+            } else {
+                setError(getApiErrorMessageFromPayload(response, t, 'common.error'));
+
+                if (showCaptcha) {
+                    setForm((prev) => ({ ...prev, turnstile_token: '' }));
+                    setTurnstileKey((prev) => prev + 1);
+                }
+            }
+        } catch (err: unknown) {
+            const error = err as { response?: { data?: { message?: string } } };
+            setError(getApiErrorMessage(error, t, 'common.error'));
+
+            if (showCaptcha) {
+                setForm((prev) => ({ ...prev, turnstile_token: '' }));
+                setTurnstileKey((prev) => prev + 1);
+            }
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const handleTurnstileSuccess = (token: string) => {
+        setForm((prev) => ({ ...prev, turnstile_token: token }));
+    };
+
+    const handleDialogClose = () => {
+        setShowSuccessDialog(false);
+        router.push('/auth/login');
+    };
+
+    return (
+        <>
+            <AuthPage>
+                <WidgetRenderer widgets={getWidgets('auth-forgot-password', 'auth-forgot-password-top')} />
+
+                <AuthPageHeader title={t('auth.forgot_password.title')} subtitle={t('auth.forgot_password.subtitle')} />
+
+                <AuthPanel>
+                    <WidgetRenderer widgets={getWidgets('auth-forgot-password', 'auth-forgot-password-before-form')} />
+                    <form onSubmit={handleSubmit} className='space-y-4'>
+                        <Input
+                            label={t('auth.forgot_password.email')}
+                            type='email'
+                            value={form.email}
+                            onChange={(e) => setForm({ ...form, email: e.target.value })}
+                            required
+                            autoComplete='email'
+                            icon={<Mail className='h-5 w-5' />}
+                            placeholder={t('auth.register.email_placeholder')}
+                        />
+
+                        <Captcha
+                            refreshKey={turnstileKey}
+                            onVerify={handleTurnstileSuccess}
+                            onError={() => {
+                                setForm((prev) => ({ ...prev, turnstile_token: '' }));
+                            }}
+                            onExpire={() => {
+                                setForm((prev) => ({ ...prev, turnstile_token: '' }));
+                            }}
+                        />
+
+                        <Button type='submit' className='group w-full' loading={loading}>
+                            {!loading && (
+                                <>
+                                    {t('auth.forgot_password.submit')}
+                                    <ArrowRight className='ml-2 h-4 w-4 transition-transform group-hover:translate-x-1' />
+                                </>
+                            )}
+                        </Button>
+
+                        <AuthAlert variant='error'>{error}</AuthAlert>
+                    </form>
+                    <WidgetRenderer widgets={getWidgets('auth-forgot-password', 'auth-forgot-password-after-form')} />
+                </AuthPanel>
+
+                <AuthFooterPrompt
+                    prompt={t('auth.forgot_password.remember')}
+                    href='/auth/login'
+                    linkLabel={t('auth.forgot_password.sign_in')}
+                />
+                <WidgetRenderer widgets={getWidgets('auth-forgot-password', 'auth-forgot-password-bottom')} />
+            </AuthPage>
+
+            <Dialog open={showSuccessDialog} onClose={handleDialogClose}>
+                <DialogHeader>
+                    <DialogTitleCustom className='flex items-center gap-2'>
+                        <div className='fp-surface-inset flex h-10 w-10 items-center justify-center rounded-lg border'>
+                            <CheckCircle className='h-5 w-5 text-emerald-500' />
+                        </div>
+                        <span>{t('auth.forgot_password.success_title')}</span>
+                    </DialogTitleCustom>
+                    <DialogDescription>{t('auth.forgot_password.success_message')}</DialogDescription>
+                </DialogHeader>
+                <DialogFooter>
+                    <Button className='w-full' onClick={handleDialogClose}>
+                        {t('auth.forgot_password.go_to_login')}
+                    </Button>
+                </DialogFooter>
+            </Dialog>
+        </>
+    );
+}

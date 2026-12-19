@@ -1,0 +1,179 @@
+name: Backend Jobs
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Backend Lint
+    runs-on: ubuntu-latest
+    # Same-repo PRs are linted (and auto-fixed) by the push run of their branch;
+    # fork PRs cannot be pushed to, so they only get the check.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Code Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          extensions: bcmath, curl, gd, mbstring, mysql, openssl, pdo, tokenizer, xml, zip
+          tools: composer:v2
+          coverage: none
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4
+        with:
+          path: backend/storage/packages
+          key: ${{ runner.os }}-composer-${{ hashFiles('backend/composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --no-suggest --prefer-dist
+      - name: Auto-fix code style
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        run: composer lint:fix
+      - name: Commit auto-fixes
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        run: |
+          if git diff --quiet; then
+            echo "Nothing to auto-fix"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -u
+          git commit -m "style: apply php-cs-fixer and phpcbf fixes"
+          for attempt in 1 2 3; do
+            git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0
+            sleep 5
+          done
+          echo "Could not push the auto-fix commit"
+          exit 1
+      - name: Lint (what cannot be auto-fixed)
+        run: composer lint
+      - name: PHPStan
+        run: storage/packages/bin/phpstan analyse --memory-limit=2G --no-progress --error-format=table
+  tests:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      database:
+        image: mariadb:11
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: yes
+          MYSQL_DATABASE: testing
+        ports:
+          - 3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+          --health-start-period=10s
+    steps:
+      - name: Code Checkout
+        uses: actions/checkout@v4
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          extensions: bcmath, curl, gd, mbstring, mysql, openssl, pdo, tokenizer, xml, zip
+          tools: composer:v2
+          coverage: none
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4
+        with:
+          path: backend/storage/packages
+          key: ${{ runner.os }}-composer-${{ hashFiles('backend/composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --no-suggest --prefer-dist
+      - name: Create storage/config directory
+        run: mkdir -p storage/config
+      - name: Generate encryption key
+        id: encryption_key
+        run: echo "key=$(head -c 32 /dev/urandom | base64)" >> $GITHUB_OUTPUT
+      - name: Create .env file
+        run: |
+          cat > storage/config/.env <<EOF
+          DATABASE_HOST=127.0.0.1
+          DATABASE_PORT=${{ job.services.database.ports[3306] }}
+          DATABASE_DATABASE=testing
+          DATABASE_USER=root
+          DATABASE_PASSWORD=
+          DATABASE_ENCRYPTION="xchacha20"
+          DATABASE_ENCRYPTION_KEY="${{ steps.encryption_key.outputs.key }}"
+          REDIS_HOST=127.0.0.1
+          REDIS_PASSWORD=testredis
+          EOF
+      - name: Wait for database
+        run: |
+          php -r "
+          \$env = parse_ini_file('storage/config/.env');
+          \$dsn = 'mysql:host=' . \$env['DATABASE_HOST'] . ';port=' . \$env['DATABASE_PORT'] . ';dbname=' . \$env['DATABASE_DATABASE'];
+          \$lastError = '';
+          for (\$attempt = 1; \$attempt <= 30; ++\$attempt) {
+            try {
+              \$pdo = new PDO(\$dsn, \$env['DATABASE_USER'], \$env['DATABASE_PASSWORD'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 5]);
+              \$pdo->query('SELECT 1');
+              echo 'Database connection successful after ' . \$attempt . ' attempt(s).' . PHP_EOL;
+              exit(0);
+            } catch (Exception \$e) {
+              \$lastError = \$e->getMessage();
+              echo 'Database not ready (attempt ' . \$attempt . '/30): ' . \$lastError . PHP_EOL;
+              sleep(2);
+            }
+          }
+          echo 'Database connection failed: ' . \$lastError . PHP_EOL;
+          exit(1);
+          "
+      - name: Run migrations
+        run: |
+          php cli migrate --skip-path-check
+          MIGRATION_EXIT=$?
+          if [ $MIGRATION_EXIT -ne 0 ]; then
+            echo "Migration command exited with code $MIGRATION_EXIT"
+            exit $MIGRATION_EXIT
+          fi
+      - name: Verify migrations ran
+        run: |
+          php -r "
+          \$env = parse_ini_file('storage/config/.env');
+          \$pdo = new PDO(
+            'mysql:host=' . \$env['DATABASE_HOST'] . ';port=' . \$env['DATABASE_PORT'] . ';dbname=' . \$env['DATABASE_DATABASE'],
+            \$env['DATABASE_USER'],
+            \$env['DATABASE_PASSWORD']
+          );
+          \$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+          \$tables = \$pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+          echo 'Tables created: ' . count(\$tables) . PHP_EOL;
+          if (count(\$tables) < 5) {
+            echo 'ERROR: Expected at least 5 tables, but only found: ' . implode(', ', \$tables) . PHP_EOL;
+            exit(1);
+          }
+          if (!in_array('featherpanel_users', \$tables)) {
+            echo 'ERROR: featherpanel_users table not found!' . PHP_EOL;
+            exit(1);
+          }
+          echo 'Migration verification successful!' . PHP_EOL;
+          "
+      - name: Run tests
+        run: composer tests

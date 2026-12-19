@@ -1,0 +1,439 @@
+<?php
+
+/*
+ * This file is part of FeatherPanel.
+ *
+ * Copyright (C) 2025 MythicalSystems Studios
+ * Copyright (C) 2025 FeatherPanel Contributors
+ * Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * See the LICENSE file or <https://www.gnu.org/licenses/>.
+ */
+
+namespace App\Controllers\Admin;
+
+use App\Chat\Realm;
+use App\Chat\Activity;
+use App\Helpers\ApiResponse;
+use OpenApi\Attributes as OA;
+use App\CloudFlare\CloudFlareRealIP;
+use App\Plugins\Events\Events\RealmsEvent;
+use App\Helpers\Validation\RequestValidator;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+#[OA\Schema(
+    schema: 'Realm',
+    type: 'object',
+    properties: [
+        new OA\Property(property: 'id', type: 'integer', description: 'Realm ID'),
+        new OA\Property(property: 'name', type: 'string', description: 'Realm name'),
+        new OA\Property(property: 'description', type: 'string', nullable: true, description: 'Realm description'),
+        new OA\Property(property: 'created_at', type: 'string', format: 'date-time', description: 'Creation timestamp'),
+        new OA\Property(property: 'updated_at', type: 'string', format: 'date-time', description: 'Last update timestamp'),
+    ]
+)]
+#[OA\Schema(
+    schema: 'RealmPagination',
+    type: 'object',
+    properties: [
+        new OA\Property(property: 'current_page', type: 'integer', description: 'Current page number'),
+        new OA\Property(property: 'per_page', type: 'integer', description: 'Records per page'),
+        new OA\Property(property: 'total_records', type: 'integer', description: 'Total number of records'),
+        new OA\Property(property: 'total_pages', type: 'integer', description: 'Total number of pages'),
+        new OA\Property(property: 'has_next', type: 'boolean', description: 'Whether there is a next page'),
+        new OA\Property(property: 'has_prev', type: 'boolean', description: 'Whether there is a previous page'),
+        new OA\Property(property: 'from', type: 'integer', description: 'Starting record number'),
+        new OA\Property(property: 'to', type: 'integer', description: 'Ending record number'),
+    ]
+)]
+#[OA\Schema(
+    schema: 'RealmCreate',
+    type: 'object',
+    required: ['name'],
+    properties: [
+        new OA\Property(property: 'name', type: 'string', description: 'Realm name', minLength: 2, maxLength: 255),
+        new OA\Property(property: 'description', type: 'string', nullable: true, description: 'Realm description', maxLength: 65535),
+        new OA\Property(property: 'id', type: 'integer', nullable: true, description: 'Optional realm ID (useful for migrations from other platforms)'),
+    ]
+)]
+#[OA\Schema(
+    schema: 'RealmUpdate',
+    type: 'object',
+    properties: [
+        new OA\Property(property: 'name', type: 'string', description: 'Realm name', minLength: 2, maxLength: 255),
+        new OA\Property(property: 'description', type: 'string', nullable: true, description: 'Realm description', maxLength: 65535),
+    ]
+)]
+class RealmsController
+{
+    #[OA\Get(
+        path: '/api/admin/realms',
+        summary: 'Get all realms',
+        description: 'Retrieve a paginated list of all realms with optional search functionality.',
+        tags: ['Admin - Realms'],
+        parameters: [
+            new OA\Parameter(
+                name: 'page',
+                in: 'query',
+                description: 'Page number for pagination',
+                required: false,
+                schema: new OA\Schema(type: 'integer', minimum: 1, default: 1)
+            ),
+            new OA\Parameter(
+                name: 'limit',
+                in: 'query',
+                description: 'Number of records per page',
+                required: false,
+                schema: new OA\Schema(type: 'integer', minimum: 1, maximum: 100, default: 10)
+            ),
+            new OA\Parameter(
+                name: 'search',
+                in: 'query',
+                description: 'Search term to filter realms by name or description',
+                required: false,
+                schema: new OA\Schema(type: 'string')
+            ),
+        ],
+        responses: [
+            new OA\Response(
+                response: 200,
+                description: 'Realms retrieved successfully',
+                content: new OA\JsonContent(
+                    properties: [
+                        new OA\Property(property: 'realms', type: 'array', items: new OA\Items(ref: '#/components/schemas/Realm')),
+                        new OA\Property(property: 'pagination', ref: '#/components/schemas/RealmPagination'),
+                        new OA\Property(property: 'search', type: 'object', properties: [
+                            new OA\Property(property: 'query', type: 'string'),
+                            new OA\Property(property: 'has_results', type: 'boolean'),
+                        ]),
+                    ]
+                )
+            ),
+            new OA\Response(response: 401, description: 'Unauthorized'),
+            new OA\Response(response: 403, description: 'Forbidden - Insufficient permissions'),
+        ]
+    )]
+    public function index(Request $request): Response
+    {
+        $page = (int) $request->query->get('page', 1);
+        $limit = (int) $request->query->get('limit', 10);
+        $search = $request->query->get('search', '');
+
+        if ($page < 1) {
+            $page = 1;
+        }
+        if ($limit < 1) {
+            $limit = 10;
+        }
+        if ($limit > 100) {
+            $limit = 100;
+        }
+
+        $offset = ($page - 1) * $limit;
+        $realms = Realm::getAll($search, $limit, $offset);
+        $total = Realm::getCount($search);
+
+        $totalPages = ceil($total / $limit);
+        $from = ($page - 1) * $limit + 1;
+        $to = min($from + $limit - 1, $total);
+
+        return ApiResponse::success([
+            'realms' => $realms,
+            'pagination' => [
+                'current_page' => $page,
+                'per_page' => $limit,
+                'total_records' => $total,
+                'total_pages' => $totalPages,
+                'has_next' => $page < $totalPages,
+                'has_prev' => $page > 1,
+                'from' => $from,
+                'to' => $to,
+            ],
+            'search' => [
+                'query' => $search,
+                'has_results' => count($realms) > 0,
+            ],
+        ], 'Realms fetched successfully', 200);
+    }
+
+    #[OA\Get(
+        path: '/api/admin/realms/{id}',
+        summary: 'Get realm by ID',
+        description: 'Retrieve a specific realm by its ID.',
+        tags: ['Admin - Realms'],
+        parameters: [
+            new OA\Parameter(
+                name: 'id',
+                in: 'path',
+                description: 'Realm ID',
+                required: true,
+                schema: new OA\Schema(type: 'integer')
+            ),
+        ],
+        responses: [
+            new OA\Response(
+                response: 200,
+                description: 'Realm retrieved successfully',
+                content: new OA\JsonContent(
+                    properties: [
+                        new OA\Property(property: 'realm', ref: '#/components/schemas/Realm'),
+                    ]
+                )
+            ),
+            new OA\Response(response: 400, description: 'Bad request - Invalid realm ID'),
+            new OA\Response(response: 401, description: 'Unauthorized'),
+            new OA\Response(response: 403, description: 'Forbidden - Insufficient permissions'),
+            new OA\Response(response: 404, description: 'Realm not found'),
+        ]
+    )]
+    public function show(Request $request, int $id): Response
+    {
+        $realm = Realm::getById($id);
+        if (!$realm) {
+            return ApiResponse::error('Realm not found', 'REALM_NOT_FOUND', 404);
+        }
+
+        return ApiResponse::success(['realm' => $realm], 'Realm fetched successfully', 200);
+    }
+
+    #[OA\Put(
+        path: '/api/admin/realms',
+        summary: 'Create new realm',
+        description: 'Create a new realm with name and optional description. Validates field lengths and data types.',
+        tags: ['Admin - Realms'],
+        requestBody: new OA\RequestBody(
+            required: true,
+            content: new OA\JsonContent(ref: '#/components/schemas/RealmCreate')
+        ),
+        responses: [
+            new OA\Response(
+                response: 201,
+                description: 'Realm created successfully',
+                content: new OA\JsonContent(
+                    properties: [
+                        new OA\Property(property: 'realm', ref: '#/components/schemas/Realm'),
+                    ]
+                )
+            ),
+            new OA\Response(response: 400, description: 'Bad request - Invalid JSON, missing required fields, invalid data types, or validation errors'),
+            new OA\Response(response: 401, description: 'Unauthorized'),
+            new OA\Response(response: 403, description: 'Forbidden - Insufficient permissions'),
+            new OA\Response(response: 500, description: 'Internal server error - Failed to create realm'),
+        ]
+    )]
+    public function create(Request $request): Response
+    {
+        $data = RequestValidator::json($request, [
+            'id' => 'sometimes|integer|min:1|max:2147483647',
+            'name' => 'required|string|min:2|max:255|single_line',
+            'description' => 'nullable|string|max_bytes:65535|no_control_chars',
+        ]);
+        if ($data instanceof Response) {
+            return $data;
+        }
+        if (isset($data['id'])) {
+            $data['id'] = (int) $data['id'];
+            // Check if realm with this ID already exists
+            if (Realm::getById($data['id'])) {
+                return ApiResponse::error('Realm with this ID already exists', 'DUPLICATE_ID', 400);
+            }
+        }
+        $id = Realm::create($data);
+        if (!$id) {
+            return ApiResponse::error('Failed to create realm', 'REALM_CREATE_FAILED', 400);
+        }
+        $realm = Realm::getById($id);
+        // Log activity
+        $admin = $request->attributes->get('user');
+        Activity::createActivity([
+            'user_uuid' => $admin['uuid'] ?? null,
+            'name' => 'create_realm',
+            'context' => 'Created realm: ' . $realm['name'],
+            'ip_address' => CloudFlareRealIP::getRealIP(),
+        ]);
+
+        // Emit event
+        global $eventManager;
+        if (isset($eventManager) && $eventManager !== null) {
+            $eventManager->emit(
+                RealmsEvent::onRealmCreated(),
+                [
+                    'realm' => $realm,
+                    'created_by' => $admin,
+                ]
+            );
+        }
+
+        return ApiResponse::success(['realm' => $realm], 'Realm created successfully', 201);
+    }
+
+    #[OA\Patch(
+        path: '/api/admin/realms/{id}',
+        summary: 'Update realm',
+        description: 'Update an existing realm. Only provided fields will be updated. Validates field lengths and data types.',
+        tags: ['Admin - Realms'],
+        parameters: [
+            new OA\Parameter(
+                name: 'id',
+                in: 'path',
+                description: 'Realm ID',
+                required: true,
+                schema: new OA\Schema(type: 'integer')
+            ),
+        ],
+        requestBody: new OA\RequestBody(
+            required: true,
+            content: new OA\JsonContent(ref: '#/components/schemas/RealmUpdate')
+        ),
+        responses: [
+            new OA\Response(
+                response: 200,
+                description: 'Realm updated successfully',
+                content: new OA\JsonContent(
+                    properties: [
+                        new OA\Property(property: 'realm', ref: '#/components/schemas/Realm'),
+                    ]
+                )
+            ),
+            new OA\Response(response: 400, description: 'Bad request - Invalid JSON, no data provided, invalid data types, or validation errors'),
+            new OA\Response(response: 401, description: 'Unauthorized'),
+            new OA\Response(response: 403, description: 'Forbidden - Insufficient permissions'),
+            new OA\Response(response: 404, description: 'Realm not found'),
+            new OA\Response(response: 500, description: 'Internal server error - Failed to update realm'),
+        ]
+    )]
+    public function update(Request $request, int $id): Response
+    {
+        $realm = Realm::getById($id);
+        if (!$realm) {
+            return ApiResponse::error('Realm not found', 'REALM_NOT_FOUND', 404);
+        }
+        $data = RequestValidator::json($request, [
+            'name' => 'sometimes|required|string|min:2|max:255|single_line',
+            'description' => 'sometimes|nullable|string|max_bytes:65535|no_control_chars',
+        ], allowEmpty: true);
+        if ($data instanceof Response) {
+            return $data;
+        }
+        if (empty($data)) {
+            return ApiResponse::error('No data provided', 'NO_DATA_PROVIDED', 400);
+        }
+        $success = Realm::update($id, $data);
+        if (!$success) {
+            return ApiResponse::error('Failed to update realm', 'REALM_UPDATE_FAILED', 400);
+        }
+        $realm = Realm::getById($id);
+        // Log activity
+        $admin = $request->attributes->get('user');
+        Activity::createActivity([
+            'user_uuid' => $admin['uuid'] ?? null,
+            'name' => 'update_realm',
+            'context' => 'Updated realm: ' . $realm['name'],
+            'ip_address' => CloudFlareRealIP::getRealIP(),
+        ]);
+
+        // Emit event
+        global $eventManager;
+        if (isset($eventManager) && $eventManager !== null) {
+            $eventManager->emit(
+                RealmsEvent::onRealmUpdated(),
+                [
+                    'realm' => $realm,
+                    'updated_data' => $data,
+                    'updated_by' => $admin,
+                ]
+            );
+        }
+
+        return ApiResponse::success(['realm' => $realm], 'Realm updated successfully', 200);
+    }
+
+    #[OA\Delete(
+        path: '/api/admin/realms/{id}',
+        summary: 'Delete realm',
+        description: 'Permanently delete a realm from the database. This action cannot be undone.',
+        tags: ['Admin - Realms'],
+        parameters: [
+            new OA\Parameter(
+                name: 'id',
+                in: 'path',
+                description: 'Realm ID',
+                required: true,
+                schema: new OA\Schema(type: 'integer')
+            ),
+        ],
+        responses: [
+            new OA\Response(
+                response: 200,
+                description: 'Realm deleted successfully',
+                content: new OA\JsonContent(
+                    properties: [
+                        new OA\Property(property: 'message', type: 'string', description: 'Success message'),
+                    ]
+                )
+            ),
+            new OA\Response(response: 400, description: 'Bad request - Invalid realm ID or realm has spells assigned'),
+            new OA\Response(response: 401, description: 'Unauthorized'),
+            new OA\Response(response: 403, description: 'Forbidden - Insufficient permissions'),
+            new OA\Response(response: 404, description: 'Realm not found'),
+            new OA\Response(response: 500, description: 'Internal server error - Failed to delete realm'),
+        ]
+    )]
+    public function delete(Request $request, int $id): Response
+    {
+        $realm = Realm::getById($id);
+        if (!$realm) {
+            return ApiResponse::error('Realm not found', 'REALM_NOT_FOUND', 404);
+        }
+
+        // Check if the realm has any spells assigned before allowing deletion
+        $spellsCount = \App\Chat\Spell::count(['realm_id' => $id]);
+        if ($spellsCount > 0) {
+            return ApiResponse::error(
+                'Cannot delete realm: there are spells assigned to this realm. Please remove or reassign all spells before deleting the realm.',
+                'REALM_HAS_SPELLS',
+                400
+            );
+        }
+
+        // Check if the realm has any subusers assigned before allowing deletion
+        $serversCount = \App\Chat\Server::count(['realms_id' => $id]);
+        if ($serversCount > 0) {
+            return ApiResponse::error('Cannot delete realm: there are servers assigned to this realm. Please remove or reassign all servers before deleting the realm.', 'REALM_HAS_SERVERS', 400);
+        }
+
+        $success = Realm::delete($id);
+        if (!$success) {
+            return ApiResponse::error('Failed to delete realm', 'REALM_DELETE_FAILED', 400);
+        }
+
+        // Log activity
+        $admin = $request->attributes->get('user');
+        Activity::createActivity([
+            'user_uuid' => $admin['uuid'] ?? null,
+            'name' => 'delete_realm',
+            'context' => 'Deleted realm: ' . $realm['name'],
+            'ip_address' => CloudFlareRealIP::getRealIP(),
+        ]);
+
+        // Emit event
+        global $eventManager;
+        if (isset($eventManager) && $eventManager !== null) {
+            $eventManager->emit(
+                RealmsEvent::onRealmDeleted(),
+                [
+                    'realm' => $realm,
+                    'deleted_by' => $admin,
+                ]
+            );
+        }
+
+        return ApiResponse::success([], 'Realm deleted successfully', 200);
+    }
+}

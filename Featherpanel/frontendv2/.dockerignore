@@ -1,0 +1,35 @@
+# Dependencies
+node_modules
+.next
+
+# Environment files
+.env
+.env.local
+.env.production
+.env.staging
+
+# IDE / OS
+.vscode
+.idea
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Git / Docker meta
+.git
+.gitignore
+Dockerfile
+.dockerignore
+
+# Hand-authored docs sources - already compiled into public/icanhasfeatherpanel/ on the host
+/icanhas/
+/docsrc/
+/README.md
+
+# Do NOT ignore public/**/*.md - RAG and view.html need those files in the image.
+
+# Dev / build noise
+tsconfig.tsbuildinfo
+dist
+build

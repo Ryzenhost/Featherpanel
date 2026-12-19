@@ -1,0 +1,96 @@
+# Caddy - FeatherPanel frontend (replaces nginx)
+# Proxies /api, /pma, /attachments, /addons, /components to backend; everything else to Next.js
+
+{
+	servers {
+		# Trust upstream/private-network reverse proxies so Caddy keeps
+		# the incoming X-Forwarded-For chain instead of collapsing it to
+		# Docker bridge hop addresses.
+		trusted_proxies static private_ranges
+	}
+}
+
+:80 {
+	# SSE streams (chatbot, Mercure live updates) must reach the browser unbuffered: never compress them
+	@compressible not path /api/user/chatbot/chat/stream /api/user/vds-chatbot/chat/stream /api/mercure
+	encode @compressible zstd gzip
+
+	request_body {
+		max_size 250MB
+	}
+
+	header X-Frame-Options "SAMEORIGIN"
+	header X-Content-Type-Options "nosniff"
+	header X-XSS-Protection "1; mode=block"
+	header Referrer-Policy "strict-origin-when-cross-origin"
+
+	# Incomplete percent-encoding (/%f, /%, /%zz): reject before Next.js.
+	# RE2 (no lookaheads): bare %, % + non-hex, or % + one hex then non-hex/end.
+	# Invalid UTF-8 sequences like %ff are handled in frontendv2/src/proxy.ts.
+	@bad_pct path_regexp %([^0-9A-Fa-f]|[0-9A-Fa-f]([^0-9A-Fa-f]|$)|$)
+	handle @bad_pct {
+		respond "Bad Request" 400
+	}
+
+	# Proxmox VNC console websocket proxy (issue #168) - single-use tickets
+	# are issued by POST /api/.../vnc-ticket; the async-runner validates them
+	# and bridges the socket to the node's vncwebsocket endpoint.
+	@vncproxy path /vnc-proxy*
+	handle @vncproxy {
+		reverse_proxy async-runner:9100
+	}
+
+	@api path /api*
+	handle @api {
+		reverse_proxy backend:80
+	}
+
+	@pma path /pma*
+	handle @pma {
+		reverse_proxy backend:80
+	}
+
+	@webmail path /webmail*
+	handle @webmail {
+		reverse_proxy backend:80
+	}
+
+	@attachments path /attachments*
+	handle @attachments {
+		reverse_proxy backend:80
+	}
+
+	@addons path /addons*
+	handle @addons {
+		reverse_proxy backend:80
+	}
+
+	@components path /components*
+	handle @components {
+		reverse_proxy backend:80
+	}
+
+	# FeatherPanel MCP (Streamable HTTP + OAuth AS)
+	@mcp path /mcp*
+	handle @mcp {
+		reverse_proxy mcp:3001 {
+			transport http {
+				read_timeout 86400s
+			}
+		}
+	}
+
+	# MCP OAuth discovery + endpoints (must not hit Next login)
+	@mcp_oauth path /.well-known/oauth-protected-resource* /.well-known/oauth-authorization-server* /authorize* /token* /register* /revoke* /oauth*
+	handle @mcp_oauth {
+		reverse_proxy mcp:3001
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:3000 {
+			transport http {
+				read_timeout 86400s
+			}
+		}
+	}
+}

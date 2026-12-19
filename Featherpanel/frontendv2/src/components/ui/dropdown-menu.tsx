@@ -1,0 +1,85 @@
+/*
+This file is part of FeatherPanel.
+
+Copyright (C) 2025 MythicalSystems Studios
+Copyright (C) 2025 FeatherPanel Contributors
+Copyright (C) 2025 Cassian Gherman (aka NaysKutzu)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file or <https://www.gnu.org/licenses/>.
+*/
+
+'use client';
+
+import * as React from 'react';
+import { Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
+import { cn } from '@/lib/utils';
+
+export const DropdownMenu = Menu;
+export const DropdownMenuTrigger = MenuButton;
+
+export function DropdownMenuContent({
+    children,
+    align = 'end',
+    className,
+}: {
+    children: React.ReactNode;
+    align?: 'start' | 'end';
+    className?: string;
+}) {
+    return (
+        <MenuItems
+            transition
+            anchor={align === 'end' ? 'bottom end' : 'bottom start'}
+            className={cn(
+                'fp-menu-surface fp-menu-anim z-50 min-w-32 overflow-hidden rounded-lg border p-1 focus:outline-none',
+                className,
+            )}
+        >
+            {children}
+        </MenuItems>
+    );
+}
+
+export function DropdownMenuItem({
+    children,
+    onClick,
+    className,
+    disabled,
+}: {
+    children: React.ReactNode;
+    onClick?: (e: React.MouseEvent) => void;
+    className?: string;
+    disabled?: boolean;
+}) {
+    return (
+        <MenuItem disabled={disabled}>
+            {({ focus, disabled }) => (
+                <button
+                    onClick={onClick}
+                    disabled={disabled}
+                    className={cn(
+                        'group flex w-full items-center rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                        focus && 'bg-primary/10 text-primary',
+                        disabled && 'cursor-not-allowed opacity-50',
+                        className,
+                    )}
+                >
+                    {children}
+                </button>
+            )}
+        </MenuItem>
+    );
+}
+
+export function DropdownMenuSeparator({ className }: { className?: string }) {
+    return <div className={cn('-mx-1 my-1 h-px bg-[var(--fp-surface-border)]', className)} />;
+}
+
+export function DropdownMenuLabel({ children, className }: { children: React.ReactNode; className?: string }) {
+    return <div className={cn('text-muted-foreground px-3 py-2 text-xs font-semibold', className)}>{children}</div>;
+}
