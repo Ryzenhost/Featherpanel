@@ -411,13 +411,16 @@ install_wings() {
 
     echo
     info "Trong panel: Admin → Nodes → tạo node, đặt cổng API là ${WINGS_API_PORT}, rồi copy Token ID và Token."
-    read -r -p "Token ID: " token_id
-    read -r -s -p "Token: " token_secret
-    echo
-    if [ -z "$token_id" ] || [ -z "$token_secret" ]; then
-        err "Thiếu Token ID hoặc Token."
-        return 1
-    fi
+    while true; do
+        read -r -p "Token ID: " token_id
+        token_id="$(printf '%s' "$token_id" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        read -r -p "Token: " token_secret
+        token_secret="$(printf '%s' "$token_secret" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        if [ -n "$token_id" ] && [ -n "$token_secret" ]; then
+            break
+        fi
+        warn "Token ID hoặc Token đang trống, nhập lại (dán xong nhấn Enter 1 lần)."
+    done
 
     local help
     help="$(featherwings configure --help 2>&1)"
